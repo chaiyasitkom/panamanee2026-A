@@ -926,6 +926,174 @@ async function _logDelete(entry) {
   } catch (e) { /* บันทึก log ไม่สำเร็จ ไม่ควรทำให้การลบล้มเหลว */ }
 }
 
+// ===== อัปเดตข้อมูลที่ลิงก์กันอยู่ (cascade) =====
+// แก้ชื่อโครงการ / เครื่องจักร / ทรัพย์สิน แล้วตามไปแก้ทุกรายการที่อ้างถึง ให้ข้อมูลทั้งระบบตรงกันเสมอ
+// ไม่แก้: เลขที่เอกสาร (เลขใบแจ้งซ่อม / ใบส่งของ / ใบเบิก) และ log ประวัติ (ล็อกอิน / กิจกรรม / การลบ)
+async function _applyUpdates(db, updates){
+  const keys = Object.keys(updates);
+  for (let i = 0; i < keys.length; i += 400) {          // แบ่งเขียนเป็นชุด ไม่ให้คำสั่งเดียวใหญ่เกิน
+    const part = {};
+    keys.slice(i, i + 400).forEach(k => { part[k] = updates[k]; });
+    await db.ref().update(part);
+  }
+  return keys.length;
+}
+async function _readAll(db, path){ return (await db.ref(path).get()).val() || {}; }
+const _entries = (v) => Array.isArray(v) ? v.map((x, i) => [i, x]) : Object.entries(v || {});
+
+async function _cascadeProjectRename(oldName, newName){
+  oldName = String(oldName || ''); newName = String(newName || '');
+  const counts = {};
+  if (!oldName || !newName || oldName === newName) return { total: 0, counts };
+  const U = {}, A = {};
+  const hit = (k) => { counts[k] = (counts[k] || 0) + 1; };
+  const is = (v) => String(v == null ? '' : v) === oldName;
+  const relabel = (v) => {               // "โครงการ · ไซต์" → เปลี่ยนเฉพาะส่วนชื่อโครงการ
+    const s = String(v || '');
+    if (s === oldName) return newName;
+    if (s.startsWith(oldName + ' · ')) return newName + s.slice(oldName.length);
+    return null;
+  };
+  const [repairs, machines, users, wds, items, moves, gens, reqs] = await Promise.all(
+    ['/repairs', '/machines', '/users', '/withdrawals', '/stockItems', '/stockMoves', '/generalRecords', '/deleteRequests'].map(p => _readAll(_db, p)));
+  const simple = (obj, path, fields, label) => Object.entries(obj).forEach(([k, r]) => {
+    if (!r) return; let h = false;
+    fields.forEach(f => { if (is(r[f])) { U[`${path}/${k}/${f}`] = newName; h = true; } });
+    if (h) hit(label);
+  });
+  Object.entries(repairs).forEach(([k, r]) => {
+    if (!r) return; let h = false;
+    if (is(r.project)) { U[`/repairs/${k}/project`] = newName; h = true; }
+    if (r.repairPlace && is(r.repairPlace.onsite)) { U[`/repairs/${k}/repairPlace/onsite`] = newName; h = true; }
+    if (r.assetInfo && is(r.assetInfo.site)) { U[`/repairs/${k}/assetInfo/site`] = newName; h = true; }
+    if (h) hit('ใบแจ้งซ่อม');
+  });
+  Object.entries(machines).forEach(([k, m]) => {
+    if (!m) return; let h = false;
+    if (is(m.project)) { U[`/machines/${k}/project`] = newName; h = true; }
+    _entries(m.transferHistory).forEach(([i, t]) => {
+      if (!t) return;
+      if (is(t.from)) { U[`/machines/${k}/transferHistory/${i}/from`] = newName; h = true; }
+      if (is(t.to))   { U[`/machines/${k}/transferHistory/${i}/to`] = newName; h = true; }
+    });
+    if (h) hit('เครื่องจักร');
+  });
+  Object.entries(users).forEach(([k, u]) => {
+    const list = u && (Array.isArray(u.projects) ? u.projects : Object.values(u.projects || {}));
+    if (list && list.some(is)) { U[`/users/${k}/projects`] = list.map(p => is(p) ? newName : p); hit('ผู้ใช้งาน (สิทธิ์โครงการ)'); }
+  });
+  simple(wds, '/withdrawals', ['project', 'department'], 'ใบเบิก');
+  simple(items, '/stockItems', ['project'], 'สต๊อกหน้างาน');
+  simple(moves, '/stockMoves', ['project'], 'ประวัติรับ/เบิกสต๊อก');
+  simple(gens, '/generalRecords', ['project'], 'ข้อมูลทั่วไป');
+  simple(reqs, '/deleteRequests', ['project'], 'คำขออนุมัติ');
+
+  const [assets, orders] = await Promise.all([_readAll(_assetDb, '/assets'), _readAll(_assetDb, '/deliveryOrders')]);
+  Object.entries(assets).forEach(([k, a]) => {
+    if (!a) return; let h = false;
+    if (is(a.site)) { A[`/assets/${k}/site`] = newName; h = true; }
+    _entries(a.transferHistory).forEach(([i, t]) => {
+      if (!t) return;
+      if (is(t.from)) { A[`/assets/${k}/transferHistory/${i}/from`] = newName; h = true; }
+      if (is(t.to))   { A[`/assets/${k}/transferHistory/${i}/to`] = newName; h = true; }
+    });
+    if (h) hit('ทรัพย์สิน');
+  });
+  Object.entries(orders).forEach(([k, d]) => {
+    if (!d) return; let h = false;
+    if (is(d.fromProject)) { A[`/deliveryOrders/${k}/fromProject`] = newName; h = true; }
+    if (is(d.toProject))   { A[`/deliveryOrders/${k}/toProject`] = newName; h = true; }
+    const lb = relabel(d.fromProjectLabel);
+    if (lb !== null) { A[`/deliveryOrders/${k}/fromProjectLabel`] = lb; h = true; }
+    _entries(d.items).forEach(([i, it]) => { if (it && is(it.from)) { A[`/deliveryOrders/${k}/items/${i}/from`] = newName; h = true; } });
+    if (h) hit('ใบส่งของ (DO)');
+  });
+  await _applyUpdates(_db, U);
+  await _applyUpdates(_assetDb, A);
+  const total = Object.values(counts).reduce((s, n) => s + n, 0);
+  return { total, counts };
+}
+
+// แก้ข้อมูลเครื่องจักร → ใบแจ้งซ่อมที่อ้างรหัสเดิม + รายการเครื่องจักรในใบส่งของ (DO)
+async function _cascadeMachine(id, before, after){
+  const counts = {};
+  const oldCode = String((before && before.code) || ''), newCode = String((after && after.code) || '');
+  const U = {}, A = {};
+  if (oldCode && newCode && oldCode !== newCode) {
+    const repairs = await _readAll(_db, '/repairs');
+    Object.entries(repairs).forEach(([k, r]) => {
+      if (r && !r.assetKey && String(r.machineCode || '') === oldCode) { U[`/repairs/${k}/machineCode`] = newCode; counts['ใบแจ้งซ่อม'] = (counts['ใบแจ้งซ่อม'] || 0) + 1; }
+    });
+  }
+  const desc = { assetCode: newCode, name: after.name, brand: after.brand, model: after.model, serial: after.serial };
+  const orders = await _readAll(_assetDb, '/deliveryOrders');
+  Object.entries(orders).forEach(([k, d]) => {
+    let h = false;
+    _entries(d && d.items).forEach(([i, it]) => {
+      if (!it || it.kind !== 'machine' || String(it.machineId) !== String(id)) return;
+      Object.entries(desc).forEach(([f, v]) => { if (v != null && String(it[f] || '') !== String(v)) { A[`/deliveryOrders/${k}/items/${i}/${f}`] = String(v); h = true; } });
+    });
+    if (h) counts['ใบส่งของ (DO)'] = (counts['ใบส่งของ (DO)'] || 0) + 1;
+  });
+  await _applyUpdates(_db, U);
+  await _applyUpdates(_assetDb, A);
+  // แคชในหน้าเว็บ — ตารางงานซ่อมจะเห็นรหัสใหม่ทันทีโดยไม่ต้องโหลดใหม่
+  if (oldCode !== newCode && newCode && window.__DATA && Array.isArray(window.__DATA.repairs)) {
+    window.__DATA.repairs.forEach(r => { if (r && !r.assetKey && String(r.machineCode || '') === oldCode) r.machineCode = newCode; });
+  }
+  return { total: Object.values(counts).reduce((s, n) => s + n, 0), counts };
+}
+
+// แก้ข้อมูลทรัพย์สิน → ใบแจ้งซ่อมที่แจ้งจากทรัพย์สินนี้ + รายการในใบส่งของ (DO)
+async function _cascadeAsset(key, before, after){
+  const counts = {};
+  const U = {}, A = {};
+  const oldCode = String((before && (before.assetCode || before.id)) || ''), newCode = String((after && (after.assetCode || after.id)) || '');
+  const info = ['name', 'brand', 'model', 'size', 'serial', 'ownership', 'holder'];
+  const changed = (r) => {
+    const out = {};
+    if (String(r.assetCode || '') !== newCode) out.assetCode = newCode;
+    if (String(r.assetName || '') !== String(after.name || '')) out.assetName = String(after.name || '');
+    if (oldCode && String(r.machineCode || '') === oldCode && newCode !== oldCode) out.machineCode = newCode;
+    info.forEach(f => { if (String((r.assetInfo || {})[f] || '') !== String(after[f] || '')) out['assetInfo/' + f] = String(after[f] || ''); });
+    return out;
+  };
+  const repairs = await _readAll(_db, '/repairs');
+  const local = {};
+  Object.entries(repairs).forEach(([k, r]) => {
+    if (!r || r.assetKey !== key) return;
+    const ch = changed(r);
+    if (!Object.keys(ch).length) return;
+    Object.entries(ch).forEach(([f, v]) => { U[`/repairs/${k}/${f}`] = v; });
+    local[k] = ch;
+    counts['ใบแจ้งซ่อม'] = (counts['ใบแจ้งซ่อม'] || 0) + 1;
+  });
+  const desc = { assetCode: newCode, name: after.name, brand: after.brand, model: after.model, serial: after.serial };
+  const orders = await _readAll(_assetDb, '/deliveryOrders');
+  Object.entries(orders).forEach(([k, d]) => {
+    let h = false;
+    _entries(d && d.items).forEach(([i, it]) => {
+      if (!it || it.key !== key || it.kind === 'machine' || it.kind === 'custom') return;
+      Object.entries(desc).forEach(([f, v]) => { if (v != null && String(it[f] || '') !== String(v)) { A[`/deliveryOrders/${k}/items/${i}/${f}`] = String(v); h = true; } });
+    });
+    if (h) counts['ใบส่งของ (DO)'] = (counts['ใบส่งของ (DO)'] || 0) + 1;
+  });
+  await _applyUpdates(_db, U);
+  await _applyUpdates(_assetDb, A);
+  if (window.__DATA && Array.isArray(window.__DATA.repairs)) {
+    window.__DATA.repairs.forEach(r => {
+      const ch = r && local[r.id];
+      if (!ch) return;
+      Object.entries(ch).forEach(([f, v]) => {
+        if (f.startsWith('assetInfo/')) { r.assetInfo = { ...(r.assetInfo || {}), [f.slice(10)]: v }; } else r[f] = v;
+      });
+    });
+  }
+  return { total: Object.values(counts).reduce((s, n) => s + n, 0), counts };
+}
+// ข้อความสรุปสั้น ๆ ไว้แสดงหลังบันทึก
+window.cascadeSummary = (c) => (c && c.total) ? Object.entries(c.counts).map(([k, n]) => `${k} ${n.toLocaleString('th-TH')}`).join(' · ') : '';
+
 async function api(action, payload = {}) {
   switch (action) {
 
@@ -1314,8 +1482,12 @@ async function api(action, payload = {}) {
 
     case 'updateProject': {
       const { id, patch } = payload;
+      const before = (await _db.ref('/projects/' + id).get()).val() || {};
       await _db.ref('/projects/' + id).update(patch);
-      return { updated: true };
+      // เปลี่ยนชื่อโครงการ → ตามไปแก้ทุกรายการที่อ้างชื่อเดิม (ข้อมูลทั้งระบบเก็บชื่อเต็มโครงการเป็นตัวเชื่อม)
+      const cascade = (patch && patch.name !== undefined && String(patch.name) !== String(before.name || ''))
+        ? await _cascadeProjectRename(before.name, patch.name) : { total: 0, counts: {} };
+      return { updated: true, cascade };
     }
 
     case 'createUser': {
@@ -1395,8 +1567,14 @@ async function api(action, payload = {}) {
         Object.assign(patch, stamp);
         delete patch.createdById; delete patch.createdByName; delete patch.createdAt;   // ผู้เพิ่มข้อมูลเดิมห้ามถูกเขียนทับ
       }
+      const descKeys = ['code', 'name', 'brand', 'model', 'serial'];
+      const touchesDesc = patch && descKeys.some(k => patch[k] !== undefined);
+      const before = touchesDesc ? ((await _db.ref('/machines/' + id).get()).val() || {}) : null;
       await _db.ref('/machines/' + id).update(patch);
-      return { updated: true, stamp };
+      // รหัส/ชื่อ/ยี่ห้อ/รุ่น/Serial เปลี่ยน → แก้ใบแจ้งซ่อมและใบส่งของที่อ้างเครื่องนี้ด้วย
+      const cascade = (before && descKeys.some(k => patch[k] !== undefined && String(patch[k] ?? '') !== String(before[k] ?? '')))
+        ? await _cascadeMachine(id, before, { ...before, ...patch }) : { total: 0, counts: {} };
+      return { updated: true, stamp, cascade };
     }
 
     case 'uploadPJ2Document': {
@@ -1524,8 +1702,11 @@ async function api(action, payload = {}) {
       clean.quantity = Number(clean.quantity) || 0;
       clean.price = (clean.price === '' || clean.price == null || isNaN(Number(clean.price))) ? '' : Math.round(Number(clean.price) * 100) / 100;
       clean.updatedAt = new Date().toISOString();
+      const prev = key ? ((await ref.get()).val() || null) : null;
       await ref.set(clean);
-      return { key: id, ...clean };
+      // แก้รหัส/ชื่อ/รายละเอียดทรัพย์สิน → แก้ใบแจ้งซ่อมและใบส่งของที่อ้างทรัพย์สินนี้ด้วย
+      const cascade = prev ? await _cascadeAsset(id, prev, clean) : { total: 0, counts: {} };
+      return { key: id, ...clean, cascade };
     }
 
 
@@ -4484,9 +4665,29 @@ function Projects({user}){
   const save = async (form) => {
     try{
       if(form.id){
-        await window.api("updateProject",{id:form.id,patch:form});
+        const old = rows.find(x=>x.id===form.id) || {};
+        const renamed = String(old.name||"") !== String(form.name||"");
+        if(renamed){
+          const c = await Swal.fire({icon:"question",title:"เปลี่ยนชื่อโครงการ?",
+            html:`<b>${String(old.name||"").replace(/</g,"&lt;")}</b> → <b>${String(form.name||"").replace(/</g,"&lt;")}</b><br/><br/><span style="font-size:13px;color:#64748B">ระบบจะอัปเดตชื่อในทุกรายการที่ลิงก์อยู่ ทั้งใบแจ้งซ่อม เครื่องจักร ทรัพย์สิน ใบส่งของ ใบเบิก สต๊อก ข้อมูลทั่วไป และสิทธิ์โครงการของผู้ใช้</span>`,
+            showCancelButton:true,confirmButtonText:"เปลี่ยนชื่อ",cancelButtonText:"ยกเลิก",confirmButtonColor:"#1E40AF"});
+          if(!c.isConfirmed) return;
+          Swal.fire({title:"กำลังอัปเดตข้อมูลที่ลิงก์อยู่...",allowOutsideClick:false,didOpen:()=>Swal.showLoading()});
+        }
+        const res = await window.api("updateProject",{id:form.id,patch:form});
         setRows(rows.map(x=>x.id===form.id?form:x));
         syncCache(all=>all.map(x=>x.id===form.id?form:x));
+        if(renamed){
+          // โหลดข้อมูลหลักใหม่ทั้งชุด ให้ทุกหน้าเห็นชื่อใหม่ · แคชที่โหลดตอนเปิดหน้าให้โหลดใหม่เอง
+          try{ await window.__DATA.bootstrap(); }catch(e){}
+          window.__DATA.siteStock = null; window.__DATA.generalRecords = null;
+          if(!(window.__ASSETSYNC && window.__ASSETSYNC.live)){ window.__DATA.assetRegistry = null; window.__DATA.deliveryOrders = null; }
+          window.dispatchEvent(new Event("rms-user-updated"));
+          setEdit(null);
+          const sum = window.cascadeSummary(res && res.cascade);
+          Swal.fire({icon:"success",title:"เปลี่ยนชื่อโครงการแล้ว",html:sum ? `อัปเดตข้อมูลที่ลิงก์อยู่แล้ว<br/><span style="font-size:13px;color:#64748B">${sum}</span>` : "ไม่มีรายการอื่นที่อ้างชื่อเดิม"});
+          return;
+        }
       } else {
         const nu = await window.api("createProject",{project:form});
         setRows([...rows,nu]);
@@ -4949,7 +5150,7 @@ function JobCard({r, onOpen}){
       <div className="jc-title"><ProblemLines title={r.title} max={2}/></div>
       <div className="jc-meta">
         <div className="row"><i className="fa-solid fa-diagram-project" style={{color:"#1E40AF"}}></i><span title={r.project||""}>{r.project ? window.projectShort(r.project) : "ไม่ระบุโครงการ"}</span></div>
-        <div className="row"><i className="fa-solid fa-industry" style={{color:"#64748B"}}></i><span>{r.machineCode||"—"}{mach?` · ${mach.name}`:""}</span></div>
+        <div className="row"><i className="fa-solid fa-industry" style={{color:"#64748B"}}></i><span>{r.machineCode||"—"}{mach?` · ${mach.name}`:r.assetName?` · ${r.assetName}`:""}</span></div>
         <div className="row"><i className={`fa-solid ${cat.icon}`} style={{color:cat.color}}></i><span>{cat.name}</span></div>
       </div>
       <div className="jc-foot">
@@ -6238,6 +6439,7 @@ function RepairDetail({r,onClose,user,onQuick,onEdit,onEditParts,onProblems,onDe
   // ชื่อเครื่องจักรจากทะเบียน — ใบแจ้งซ่อมเก็บแค่รหัสไว้ จึงต้องไปดึงชื่อมาแสดงคู่กัน
   const linkedMachine = (window.__DATA.machines||[]).find(x=>x.code===r.machineCode) || null;
   const machineCard = linkedMachine ? [linkedMachine.name,[linkedMachine.brand,linkedMachine.model].filter(Boolean).join(" ")].filter(Boolean).join(" · ") : "";
+  const assetInfo = r.assetKey ? (r.assetInfo || {name:r.assetName}) : null;   // แจ้งซ่อมจากทะเบียนทรัพย์สิน
   return (
     <>
     <Modal open={true} onClose={onClose} title={<>ใบแจ้งซ่อม <span className="ticket-id" style={{marginLeft:6}}>{r.running}</span></>} size="lg"
@@ -6276,6 +6478,11 @@ function RepairDetail({r,onClose,user,onQuick,onEdit,onEditParts,onProblems,onDe
         </div>
         {r.repairNote && <div className="full"><div className="k" style={{color:"var(--primary)"}}><i className="fa-solid fa-screwdriver-wrench" style={{marginRight:5}}></i>รายละเอียดการซ่อม</div><div className="v" style={{fontSize:13,lineHeight:1.6,whiteSpace:"pre-wrap",background:"#EFF6FF",border:"1px solid #BFDBFE",borderRadius:8,padding:"10px 12px",marginTop:4}}>{r.repairNote}</div></div>}
         <div><div className="k">เลขที่ไซต์งาน</div><div className="v mono">{r.siteId||"—"}</div></div>
+        {assetInfo ? <div><div className="k">ทรัพย์สิน (ทะเบียนทรัพย์สิน)</div><div className="v">
+          <span style={{display:"inline-flex",alignItems:"center",gap:6,padding:"3px 10px",borderRadius:7,background:"#F5F3FF",border:"1px solid #DDD6FE",color:"#6D28D9",fontFamily:"JetBrains Mono,monospace",fontSize:12.5}}>
+            <i className="fa-solid fa-boxes-stacked" style={{fontSize:11}}></i>{r.assetCode||r.machineCode||"—"}</span>
+          <div style={{fontSize:12,color:"var(--muted)",marginTop:4}}>{[assetInfo.name,[assetInfo.brand,assetInfo.model].filter(Boolean).join(" "),assetInfo.serial?`S/N ${assetInfo.serial}`:""].filter(Boolean).join(" · ")}</div>
+        </div></div> :
         <div><div className="k">รหัสเครื่องจักร</div><div className="v">
           {r.machineCode ? (
             <button type="button" onClick={()=>setMachineView(true)} title="ดูข้อมูลเครื่องจักร"
@@ -6286,7 +6493,7 @@ function RepairDetail({r,onClose,user,onQuick,onEdit,onEditParts,onProblems,onDe
             </button>
           ) : <span className="mono">—</span>}
           {machineCard && <div style={{fontSize:12,color:"var(--muted)",marginTop:4}}>{machineCard}</div>}
-        </div></div>
+        </div></div>}
         <div><div className="k">เลขมิเตอร์กิโลเมตร</div><div className="v">{r.odometerKm ? Number(r.odometerKm).toLocaleString("th-TH") : "—"}</div></div>
         <div><div className="k">เลขมิเตอร์ชั่วโมง</div><div className="v">{r.hourMeter ? Number(r.hourMeter).toLocaleString("th-TH") : "—"}</div></div>
         <div><div className="k">พนักงานขับ / ผู้ควบคุม</div><div className="v">{r.driverName||"—"}</div></div>
@@ -6447,8 +6654,9 @@ function repairReporterSigner(r){
 
 window.buildRepairFormDoc = function(r, user){
   const esc = s => String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-  const m = (window.__DATA.machines||[]).find(x=>x.code===r.machineCode) || {};
-  const cat = (window.getCategory && window.getCategory(r.categoryId)) || {};
+  const m = (window.__DATA.machines||[]).find(x=>x.code===r.machineCode) || (r.assetKey ? (r.assetInfo||{}) : {});
+  const cat0 = (window.getCategory && window.getCategory(r.categoryId)) || {};
+  const cat = r.assetKey ? {...cat0, name:[r.assetName, "(ทะเบียนทรัพย์สิน)"].filter(Boolean).join(" ")} : cat0;
   const probs = window.getProblems(r);
   const fmtDate = d => { if(!d) return ""; const dt=new Date(d); if(isNaN(dt)) return ""; const y=(dt.getFullYear()+543)%100; return dt.getDate()+"/"+(dt.getMonth()+1)+"/"+String(y).padStart(2,"0"); };
   const dateStr = fmtDate(r.createdAt);
@@ -7488,6 +7696,8 @@ function Machines({user}){
         const saved = {...form, ...((res&&res.stamp)||{})};
         setRows(rows.map(x=>x.id===form.id?saved:x));
         syncCache(all=>all.map(x=>x.id===form.id?saved:x));
+        const sum = window.cascadeSummary(res && res.cascade);
+        if(sum){ setEdit(null); Swal.fire({icon:"success",title:"บันทึกสำเร็จ",text:`อัปเดตข้อมูลที่ลิงก์อยู่แล้ว: ${sum}`,timer:3500,showConfirmButton:false,toast:true,position:"top-end"}); return; }
       } else {
         const nu = await window.api("createMachine",{m:form,by:{id:user.id,name:user.name}});
         setRows([...rows,nu]);
@@ -9528,8 +9738,48 @@ function NewRequest({user,goTo}){
 
   const initProject = window.getActiveProject(user)||"";
   const todayStr = (()=>{ const d=new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`; })();
-  const [f,setF] = React.useState({title:"",categoryId:"",project:initProject,subSite:"",machineCode:"",siteId:"",odometerKm:"",hourMeter:"",driverName:"",reportDate:todayStr,placeMode:"onsite",placeOnsite:initProject,placeOther:"",photos:[]});
+  const [f,setF] = React.useState({title:"",categoryId:"",project:initProject,subSite:"",machineCode:"",assetKey:"",siteId:"",odometerKm:"",hourMeter:"",driverName:"",reportDate:todayStr,placeMode:"onsite",placeOnsite:initProject,placeOther:"",photos:[]});
   const [loading,setLoading] = React.useState(false);
+
+  // ── "อื่น ๆ" = แจ้งซ่อมของที่อยู่ในทะเบียนทรัพย์สิน (คนละฐานข้อมูลกับทะเบียนเครื่องจักร) ──
+  const ASSET_CAT = "__asset";
+  const isAsset = f.categoryId === ASSET_CAT;
+  const [assets,setAssets] = React.useState(()=>(window.__ASSETSYNC && window.__ASSETSYNC.assets) || window.__DATA.assetRegistry || null);
+  const [assetQ,setAssetQ] = React.useState("");
+  const [assetAll,setAssetAll] = React.useState(false);     // ดูทรัพย์สินทุกโครงการ (กรณีของยังไม่ได้ย้ายเข้าโครงการในทะเบียน)
+  React.useEffect(()=>{
+    if(!isAsset) return;
+    const unsub = window.__ASSETSYNC.subscribe(kind=>{ if(kind==="assets" && window.__ASSETSYNC.assets) setAssets(window.__ASSETSYNC.assets); });
+    if(!assets) window.api("loadAssetRegistry")
+      .then(list=>setAssets(prev=>prev || list.sort((a,b)=>String(a.assetCode||"").localeCompare(String(b.assetCode||""),"th"))))
+      .catch(err=>{ setAssets(prev=>prev||[]); Swal.fire({icon:"error",title:"โหลดทะเบียนทรัพย์สินไม่สำเร็จ",text:err.message}); });
+    return unsub;
+  },[isAsset]);
+  const projectAssets = React.useMemo(()=>{
+    if(!isAsset || !assets) return [];
+    return assets.filter(a=>{
+      if(a.quantity!=null && a.quantity!=="" && Number(a.quantity)<=0) return false;    // ย้ายออกหมดแล้ว
+      if(assetAll) return true;
+      if(a.site!==f.project) return false;
+      if(f.subSite && (a.subSite||"") && a.subSite!==f.subSite) return false;
+      return true;
+    });
+  },[isAsset,assets,f.project,f.subSite,assetAll]);
+  const shownAssets = React.useMemo(()=>{
+    const kw = assetQ.trim().toLowerCase();
+    const list = !kw ? projectAssets : projectAssets.filter(a=>[a.assetCode,a.id,a.name,a.brand,a.model,a.serial,a.size,a.site,a.subSite,a.holder].some(v=>String(v||"").toLowerCase().includes(kw)));
+    return list.slice(0,300);
+  },[projectAssets,assetQ]);
+  const selAsset = isAsset && f.assetKey ? (assets||[]).find(a=>a.key===f.assetKey) : null;
+  // หมวดหมู่งานซ่อมของรายการจากทะเบียนทรัพย์สิน = หมวด "อื่น ๆ" ที่มีอยู่ในระบบ (ถ้ามี)
+  const otherCategoryId = React.useMemo(()=>{ const c=(window.__DATA.categories||[]).find(c=>/อื่น/.test(String(c.name||""))); return c ? c.id : ""; },[]);
+  const onAssetChange = (key) => setF(prev=>{
+    const a = (assets||[]).find(x=>x.key===key);
+    return { ...prev, assetKey:key, machineCode:a ? String(a.assetCode||a.id||"") : "",
+      subSite: prev.subSite || (a && a.site===prev.project && a.subSite) || "",
+      hourMeter:"", odometerKm:"", driverName:"" };
+  });
+  const picked = isAsset ? !!f.assetKey : !!f.machineCode;   // เลือกเครื่องจักร/ทรัพย์สินแล้ว → เปิดช่องรายละเอียดอาการ
 
   // เลือกไซต์งานย่อยแล้ว = เห็นเฉพาะเครื่องจักรที่ประจำไซต์นั้น (เครื่องที่ยังไม่ได้ระบุไซต์ยังแสดงอยู่ เพราะเป็นของกลางโครงการ)
   const projectMachines = React.useMemo(()=>{
@@ -9544,9 +9794,9 @@ function NewRequest({user,goTo}){
   const projectCategories = React.useMemo(()=>{ const ids=new Set(projectMachines.map(m=>m.categoryId).filter(Boolean)); return (window.__DATA.categories||[]).filter(c=>ids.has(c.id)); },[projectMachines]);
 
   // เปลี่ยนโครงการ → เติมชื่อโครงการลงช่อง "ส่งช่างซ่อมหน้างาน ที่" ให้ (ถ้าผู้ใช้ยังไม่ได้แก้เอง)
-  const onProjectChange = (p) => setF(prev=>({...prev,project:p,subSite:"",categoryId:"",machineCode:"",placeOnsite:(!prev.placeOnsite||prev.placeOnsite===prev.project)?p:prev.placeOnsite}));
-  const onSubSiteChange = (s) => setF(prev=>({...prev,subSite:s,machineCode:""}));
-  const onCategoryChange = (cid) => setF(prev=>({...prev,categoryId:cid,machineCode:""}));
+  const onProjectChange = (p) => setF(prev=>({...prev,project:p,subSite:"",categoryId:"",machineCode:"",assetKey:"",placeOnsite:(!prev.placeOnsite||prev.placeOnsite===prev.project)?p:prev.placeOnsite}));
+  const onSubSiteChange = (s) => setF(prev=>({...prev,subSite:s,machineCode:"",assetKey:""}));
+  const onCategoryChange = (cid) => { setAssetQ(""); setF(prev=>({...prev,categoryId:cid,machineCode:"",assetKey:""})); };
   // เลือกเครื่องจักร → เติมไซต์ / เลขมิเตอร์ชั่วโมง / พนักงานขับ จากทะเบียนเครื่องจักรให้ (ผู้แจ้งแก้ทับได้)
   const onMachineChange = (code) => setF(prev=>{
     const sel = projectMachines.find(m=>m.code===code);
@@ -9563,6 +9813,7 @@ function NewRequest({user,goTo}){
   const submit = async () => {
     if(!f.project){ Swal.fire({icon:"warning",title:"กรอกข้อมูลไม่ครบ",text:"กรุณาเลือกโครงการ/หน่วยงานก่อน"}); return; }
     if(!f.categoryId){ Swal.fire({icon:"warning",title:"กรอกข้อมูลไม่ครบ",text:"กรุณาเลือกหมวดหมู่"}); return; }
+    if(isAsset && !f.assetKey){ Swal.fire({icon:"warning",title:"กรอกข้อมูลไม่ครบ",text:"กรุณาเลือกรายการจากทะเบียนทรัพย์สิน"}); return; }
     const title = (f.title||"").split("\n").map(s=>s.trim()).filter(Boolean).join("\n");
     if(!title){ Swal.fire({icon:"warning",title:"กรอกข้อมูลไม่ครบ",text:"กรุณาระบุอาการ/ปัญหาอย่างน้อย 1 รายการ"}); return; }
     setLoading(true);
@@ -9574,7 +9825,16 @@ function NewRequest({user,goTo}){
         reportAt: "", note: "",
       };
       const createdAt = f.reportDate ? new Date(f.reportDate+"T00:00:00").toISOString() : undefined;
-      const repair = {siteId:f.siteId,title,desc:"",problems:title.split("\n").filter(Boolean).map(t=>({text:t,status:"new"})),project:f.project,subSite:f.subSite||"",categoryId:f.categoryId,status:"new",reporterId:user.id,reporterName:user.name,assignedId:"",cost:"",machineCode:f.machineCode,odometerKm:f.odometerKm||"",hourMeter:f.hourMeter||"",driverName:f.driverName||"",repairPlace,photos:(f.photos||[]).filter(Boolean),createdAt};
+      const repair = {siteId:f.siteId,title,desc:"",problems:title.split("\n").filter(Boolean).map(t=>({text:t,status:"new"})),project:f.project,subSite:f.subSite||"",categoryId:isAsset?otherCategoryId:f.categoryId,status:"new",reporterId:user.id,reporterName:user.name,assignedId:"",cost:"",machineCode:f.machineCode,odometerKm:f.odometerKm||"",hourMeter:f.hourMeter||"",driverName:f.driverName||"",repairPlace,photos:(f.photos||[]).filter(Boolean),createdAt};
+      // ผูกกับทะเบียนทรัพย์สิน — เก็บสำเนาข้อมูลหลักไว้ด้วย ใบงานยังอ่านได้แม้ทรัพย์สินถูกแก้/ย้ายภายหลัง
+      if(isAsset && selAsset){
+        repair.source = "asset";
+        repair.assetKey = selAsset.key;
+        repair.assetCode = String(selAsset.assetCode||selAsset.id||"");
+        repair.assetName = String(selAsset.name||"");
+        repair.assetInfo = { name:String(selAsset.name||""), brand:String(selAsset.brand||""), model:String(selAsset.model||""), size:String(selAsset.size||""),
+          serial:String(selAsset.serial||""), ownership:String(selAsset.ownership||""), holder:String(selAsset.holder||""), site:String(selAsset.site||""), subSite:String(selAsset.subSite||"") };
+      }
       const saved = await window.api("createRepair",{repair});
       saved.createdAt = new Date(saved.createdAt);
       saved.timeline = [{status:"new",when:new Date(),by:user.name,note:"แจ้งเข้าระบบ"}];
@@ -9595,7 +9855,7 @@ function NewRequest({user,goTo}){
       <div className="card-h"><div><h3>แบบฟอร์มแจ้งซ่อม</h3><div className="sub">ระบบจะออกเลขที่ใบแจ้งซ่อมให้อัตโนมัติหลังส่งแบบฟอร์ม</div></div></div>
       <div className="card-body">
         <div style={{display:"flex",gap:8,marginBottom:18,flexWrap:"wrap"}}>
-          {[{n:1,l:"เลือกโครงการ",done:!!f.project},{n:2,l:"เลือกหมวดหมู่",done:!!f.categoryId,disabled:!f.project},{n:3,l:"เลือกเครื่องจักร",done:!!f.machineCode,disabled:!f.categoryId},{n:4,l:"รายละเอียดอาการ",done:(f.title||"").split("\n").some(s=>s.trim()),disabled:!f.machineCode}].map(s=>(
+          {[{n:1,l:"เลือกโครงการ",done:!!f.project},{n:2,l:"เลือกหมวดหมู่",done:!!f.categoryId,disabled:!f.project},{n:3,l:isAsset?"เลือกทรัพย์สิน":"เลือกเครื่องจักร",done:picked,disabled:!f.categoryId},{n:4,l:"รายละเอียดอาการ",done:(f.title||"").split("\n").some(s=>s.trim()),disabled:!picked}].map(s=>(
             <div key={s.n} style={{display:"flex",alignItems:"center",gap:8,padding:"8px 14px",borderRadius:999,background:s.done?"rgba(16,185,129,.1)":s.disabled?"var(--bg)":"var(--accent-soft)",border:`1px solid ${s.done?"rgba(16,185,129,.3)":s.disabled?"var(--line)":"rgba(30,64,175,.2)"}`,color:s.done?"#047857":s.disabled?"var(--muted)":"var(--primary)",fontSize:13,fontWeight:500,opacity:s.disabled?0.55:1}}>
               <span style={{width:22,height:22,borderRadius:"50%",display:"grid",placeItems:"center",fontSize:11,background:s.done?"#10B981":s.disabled?"var(--line)":"var(--primary)",color:"#fff"}}>{s.done?<i className="fa-solid fa-check"></i>:s.n}</span>
               {s.l}
@@ -9613,9 +9873,42 @@ function NewRequest({user,goTo}){
 
           <div className="form-field full">
             <label><span style={{display:"inline-flex",alignItems:"center",gap:6}}><span style={{width:20,height:20,borderRadius:"50%",background:f.project?"var(--primary)":"var(--line)",color:"#fff",fontSize:11,display:"inline-grid",placeItems:"center",fontWeight:600}}>2</span>หมวดหมู่ *</span></label>
-            <select value={f.categoryId} onChange={e=>onCategoryChange(e.target.value)} disabled={!f.project}><option value="">{!f.project?"— กรุณาเลือกโครงการก่อน —":projectCategories.length===0?"— ไม่พบหมวดหมู่ในโครงการนี้ —":"— เลือกหมวดหมู่ —"}</option>{projectCategories.map(c=>(<option key={c.id} value={c.id}>{c.name}</option>))}</select>
-            {f.project&&projectCategories.length>0&&<div className="hint">พบ {projectCategories.length} หมวดหมู่ในโครงการ "{f.project}"</div>}
+            <select value={f.categoryId} onChange={e=>onCategoryChange(e.target.value)} disabled={!f.project}><option value="">{!f.project?"— กรุณาเลือกโครงการก่อน —":projectCategories.length===0?"— ไม่พบหมวดหมู่ในโครงการนี้ —":"— เลือกหมวดหมู่ —"}</option>{projectCategories.map(c=>(<option key={c.id} value={c.id}>{c.name}</option>))}{f.project && <option value={ASSET_CAT}>อื่น ๆ — เลือกจากทะเบียนทรัพย์สิน</option>}</select>
+            {f.project&&!isAsset&&<div className="hint">{projectCategories.length>0?`พบ ${projectCategories.length} หมวดหมู่ในโครงการ "${f.project}" · `:""}ของที่ไม่อยู่ในทะเบียนเครื่องจักร เลือก "อื่น ๆ" เพื่อแจ้งซ่อมจากทะเบียนทรัพย์สิน</div>}
+            {isAsset&&<div className="hint"><i className="fa-solid fa-boxes-stacked" style={{marginRight:5}}></i>ดึงรายการจากทะเบียนทรัพย์สิน · ใบแจ้งซ่อมจะลงหมวด "{(window.getCategory(otherCategoryId)||{}).name && otherCategoryId ? window.getCategory(otherCategoryId).name : "อื่น ๆ"}"</div>}
           </div>
+          {isAsset ? (
+          <div className="form-field full">
+            <label><span style={{display:"inline-flex",alignItems:"center",gap:6}}><span style={{width:20,height:20,borderRadius:"50%",background:"var(--primary)",color:"#fff",fontSize:11,display:"inline-grid",placeItems:"center",fontWeight:600}}>3</span>ทรัพย์สิน (จากทะเบียนทรัพย์สิน) *</span></label>
+            {!assets ? (
+              <div style={{display:"flex",alignItems:"center",gap:8,color:"var(--muted)",fontSize:13,padding:"8px 0"}}><div className="spinner" style={{width:16,height:16,borderWidth:2}}></div>กำลังโหลดทะเบียนทรัพย์สิน...</div>
+            ) : (<>
+              <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:8}}>
+                <input value={assetQ} onChange={e=>setAssetQ(e.target.value)} placeholder="ค้นหา รหัส / ชื่อ / ยี่ห้อ / รุ่น / Serial..." style={{flex:"1 1 220px",minWidth:0}} />
+                <label style={{display:"inline-flex",alignItems:"center",gap:6,margin:0,fontWeight:400,fontSize:13,whiteSpace:"nowrap"}}>
+                  <input type="checkbox" checked={assetAll} onChange={e=>{ setAssetAll(e.target.checked); setF(prev=>({...prev,assetKey:"",machineCode:""})); }} style={{width:"auto",margin:0}} />
+                  แสดงทุกโครงการ
+                </label>
+              </div>
+              <select value={f.assetKey} onChange={e=>onAssetChange(e.target.value)}>
+                <option value="">{projectAssets.length===0 ? (assetAll ? "— ไม่พบทรัพย์สิน —" : "— ไม่พบทรัพย์สินในโครงการนี้ —") : shownAssets.length===0 ? "— ไม่พบรายการที่ค้นหา —" : `— เลือกทรัพย์สิน (${shownAssets.length}${projectAssets.length>shownAssets.length?` จาก ${projectAssets.length}`:""}) —`}</option>
+                {selAsset && !shownAssets.some(a=>a.key===selAsset.key) && <option value={selAsset.key}>{selAsset.assetCode||selAsset.id||"-"} — {selAsset.name}</option>}
+                {shownAssets.map(a=>(<option key={a.key} value={a.key}>{a.assetCode||a.id||"-"} — {a.name||"(ไม่มีชื่อ)"}{a.brand?` (${a.brand}${a.model?` ${a.model}`:""})`:""}{a.serial?` · S/N ${a.serial}`:""}{assetAll&&a.site?` · ${window.projectShort(a.site)}`:""}</option>))}
+              </select>
+              <div className="hint">{assetAll ? "แสดงทรัพย์สินทุกโครงการ" : `ทรัพย์สินที่อยู่ในโครงการ "${f.project}"${f.subSite?` · ไซต์ ${f.subSite}`:""}`} · ไม่พบรายการ? ติ๊ก "แสดงทุกโครงการ"</div>
+              {selAsset && (
+                <div style={{marginTop:8,display:"flex",flexWrap:"wrap",gap:8,padding:"9px 12px",background:"#F5F3FF",border:"1px solid #DDD6FE",borderRadius:8,fontSize:13}}>
+                  <span><span style={{color:"var(--muted)"}}>รหัส:</span> <span className="mono">{selAsset.assetCode||selAsset.id||"—"}</span></span>
+                  <span style={{color:"var(--line)"}}>·</span><span><span style={{color:"var(--muted)"}}>ชื่อ:</span> {selAsset.name||"—"}</span>
+                  {selAsset.brand&&<><span style={{color:"var(--line)"}}>·</span><span><span style={{color:"var(--muted)"}}>ยี่ห้อ:</span> {selAsset.brand}{selAsset.model?` ${selAsset.model}`:""}</span></>}
+                  {selAsset.serial&&<><span style={{color:"var(--line)"}}>·</span><span><span style={{color:"var(--muted)"}}>S/N:</span> <span className="mono">{selAsset.serial}</span></span></>}
+                  {selAsset.site&&<><span style={{color:"var(--line)"}}>·</span><span><span style={{color:"var(--muted)"}}>อยู่ที่:</span> {window.projectShort(selAsset.site)}{selAsset.subSite?` · ${selAsset.subSite}`:""}</span></>}
+                  {selAsset.holder&&<><span style={{color:"var(--line)"}}>·</span><span><span style={{color:"var(--muted)"}}>ผู้ถือครอง:</span> {selAsset.holder}</span></>}
+                </div>
+              )}
+            </>)}
+          </div>
+          ) : (
           <div className="form-field full">
             <label><span style={{display:"inline-flex",alignItems:"center",gap:6}}><span style={{width:20,height:20,borderRadius:"50%",background:f.categoryId?"var(--primary)":"var(--line)",color:"#fff",fontSize:11,display:"inline-grid",placeItems:"center",fontWeight:600}}>3</span>เครื่องจักร</span></label>
             <select value={f.machineCode} onChange={e=>onMachineChange(e.target.value)} disabled={!f.categoryId}><option value="">{!f.project?"— กรุณาเลือกโครงการก่อน —":!f.categoryId?"— กรุณาเลือกหมวดหมู่ก่อน —":filteredMachines.length===0?"— ไม่พบเครื่องจักร —":"— เลือกเครื่องจักร —"}</option>{filteredMachines.map(m=>(<option key={m.id} value={m.code}>{m.code} — {m.name}{m.brand?` (${m.brand}${m.model?` ${m.model}`:""})`:""}{m.serial?` · S/N ${m.serial}`:""}</option>))}</select>
@@ -9629,8 +9922,9 @@ function NewRequest({user,goTo}){
               </div>
             ) : null; })()}
           </div>
+          )}
           {/* ค่ามิเตอร์ ณ วันที่แจ้ง + คนขับ — เติมจากทะเบียนเครื่องจักรให้ก่อน แก้ทับได้ ค่าที่กรอกจะขึ้นบนใบแจ้งซ่อม */}
-          <div className="form-field full" style={{opacity:f.machineCode?1:0.5,pointerEvents:f.machineCode?"auto":"none"}}>
+          <div className="form-field full" style={{opacity:picked?1:0.5,pointerEvents:picked?"auto":"none"}}>
             <label><i className="fa-solid fa-gauge" style={{color:"var(--primary)",marginRight:6}}></i>ข้อมูลเครื่อง ณ วันที่แจ้ง</label>
             <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:10}}>
               <div>
@@ -9648,11 +9942,11 @@ function NewRequest({user,goTo}){
             </div>
             <div className="hint">ไม่บังคับ · ระบบเติมเลขชั่วโมงและชื่อคนขับจากทะเบียนเครื่องจักรให้ แก้ให้ตรงกับหน้างานได้</div>
           </div>
-          <div className="form-field full" style={{opacity:f.machineCode?1:0.5,pointerEvents:f.machineCode?"auto":"none"}}><label>อาการ/ปัญหา * <span style={{color:"var(--muted)",fontWeight:400,fontSize:12}}>(เพิ่มได้หลายรายการ)</span></label><ProblemsField value={f.title} onChange={v=>setF({...f,title:v})} /></div>
+          <div className="form-field full" style={{opacity:picked?1:0.5,pointerEvents:picked?"auto":"none"}}><label>อาการ/ปัญหา * <span style={{color:"var(--muted)",fontWeight:400,fontSize:12}}>(เพิ่มได้หลายรายการ)</span></label><ProblemsField value={f.title} onChange={v=>setF({...f,title:v})} /></div>
           <div className="form-field full"><label><i className="fa-solid fa-images" style={{color:"var(--primary)",marginRight:6}}></i>รูปภาพประกอบ <span style={{color:"var(--muted)",fontWeight:400,fontSize:12}}>(ไม่บังคับ · สูงสุด 5 รูป)</span></label><PhotosField value={f.photos} onChange={v=>setF({...f,photos:v})} /></div>
-          <div className="form-field full" style={{opacity:f.machineCode?1:0.5,pointerEvents:f.machineCode?"auto":"none"}}><label>เลขที่ใบแจ้งซ่อม (ที่ไซต์งาน)</label><input value={f.siteId} onChange={e=>setF({...f,siteId:e.target.value})} placeholder="เช่น WR-1234" /><div className="hint">ไม่บังคับ · กรอกเลขที่จากใบงานจริงที่ไซต์</div></div>
-          <div className="form-field full" style={{opacity:f.machineCode?1:0.5,pointerEvents:f.machineCode?"auto":"none"}}><label><i className="fa-solid fa-calendar-day" style={{color:"var(--primary)",marginRight:6}}></i>วันที่แจ้ง</label><input type="date" value={f.reportDate} onChange={e=>setF({...f,reportDate:e.target.value})} /><div className="hint">ระบบเติมวันที่ปัจจุบันให้ · แก้ไขได้</div></div>
-          <div className="form-field full" style={{opacity:f.machineCode?1:0.5,pointerEvents:f.machineCode?"auto":"none"}}>
+          <div className="form-field full" style={{opacity:picked?1:0.5,pointerEvents:picked?"auto":"none"}}><label>เลขที่ใบแจ้งซ่อม (ที่ไซต์งาน)</label><input value={f.siteId} onChange={e=>setF({...f,siteId:e.target.value})} placeholder="เช่น WR-1234" /><div className="hint">ไม่บังคับ · กรอกเลขที่จากใบงานจริงที่ไซต์</div></div>
+          <div className="form-field full" style={{opacity:picked?1:0.5,pointerEvents:picked?"auto":"none"}}><label><i className="fa-solid fa-calendar-day" style={{color:"var(--primary)",marginRight:6}}></i>วันที่แจ้ง</label><input type="date" value={f.reportDate} onChange={e=>setF({...f,reportDate:e.target.value})} /><div className="hint">ระบบเติมวันที่ปัจจุบันให้ · แก้ไขได้</div></div>
+          <div className="form-field full" style={{opacity:picked?1:0.5,pointerEvents:picked?"auto":"none"}}>
             <label><i className="fa-solid fa-location-dot" style={{color:"var(--primary)",marginRight:6}}></i>สถานที่ทำการซ่อม</label>
             <div style={{display:"grid",gap:10,border:"1px solid var(--line)",borderRadius:10,padding:"12px 14px"}}>
               <label style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",margin:0,fontWeight:400}}>
@@ -10077,9 +10371,11 @@ function AssetRegistry({user}){
     }
     const saved = await window.api("saveAssetRegistry",{ key: form.key || "", asset: form, by: user.name });
     const base = rows || [];
+    const sum = window.cascadeSummary(saved && saved.cascade);
+    delete saved.cascade;
     commit(base.some(x=>x.key===saved.key) ? base.map(x=>x.key===saved.key?saved:x) : base.concat([saved]));
     setEdit(null);
-    Swal.fire({icon:"success",title:form.key?"บันทึกการแก้ไขแล้ว":"เพิ่มทรัพย์สินแล้ว",timer:1400,showConfirmButton:false,toast:true,position:"top-end"});
+    Swal.fire({icon:"success",title:form.key?"บันทึกการแก้ไขแล้ว":"เพิ่มทรัพย์สินแล้ว",text:sum?`อัปเดตข้อมูลที่ลิงก์อยู่แล้ว: ${sum}`:undefined,timer:sum?3500:1400,showConfirmButton:false,toast:true,position:"top-end"});
   };
 
   const remove = async (r) => {

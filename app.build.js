@@ -403,6 +403,275 @@ async function _logDelete(entry) {
     });
   } catch (e) {}
 }
+async function _applyUpdates(db, updates) {
+  const keys = Object.keys(updates);
+  for (let i = 0; i < keys.length; i += 400) {
+    const part = {};
+    keys.slice(i, i + 400).forEach(k => {
+      part[k] = updates[k];
+    });
+    await db.ref().update(part);
+  }
+  return keys.length;
+}
+async function _readAll(db, path) {
+  return (await db.ref(path).get()).val() || {};
+}
+const _entries = v => Array.isArray(v) ? v.map((x, i) => [i, x]) : Object.entries(v || {});
+async function _cascadeProjectRename(oldName, newName) {
+  oldName = String(oldName || '');
+  newName = String(newName || '');
+  const counts = {};
+  if (!oldName || !newName || oldName === newName) return {
+    total: 0,
+    counts
+  };
+  const U = {},
+    A = {};
+  const hit = k => {
+    counts[k] = (counts[k] || 0) + 1;
+  };
+  const is = v => String(v == null ? '' : v) === oldName;
+  const relabel = v => {
+    const s = String(v || '');
+    if (s === oldName) return newName;
+    if (s.startsWith(oldName + ' · ')) return newName + s.slice(oldName.length);
+    return null;
+  };
+  const [repairs, machines, users, wds, items, moves, gens, reqs] = await Promise.all(['/repairs', '/machines', '/users', '/withdrawals', '/stockItems', '/stockMoves', '/generalRecords', '/deleteRequests'].map(p => _readAll(_db, p)));
+  const simple = (obj, path, fields, label) => Object.entries(obj).forEach(([k, r]) => {
+    if (!r) return;
+    let h = false;
+    fields.forEach(f => {
+      if (is(r[f])) {
+        U[`${path}/${k}/${f}`] = newName;
+        h = true;
+      }
+    });
+    if (h) hit(label);
+  });
+  Object.entries(repairs).forEach(([k, r]) => {
+    if (!r) return;
+    let h = false;
+    if (is(r.project)) {
+      U[`/repairs/${k}/project`] = newName;
+      h = true;
+    }
+    if (r.repairPlace && is(r.repairPlace.onsite)) {
+      U[`/repairs/${k}/repairPlace/onsite`] = newName;
+      h = true;
+    }
+    if (r.assetInfo && is(r.assetInfo.site)) {
+      U[`/repairs/${k}/assetInfo/site`] = newName;
+      h = true;
+    }
+    if (h) hit('ใบแจ้งซ่อม');
+  });
+  Object.entries(machines).forEach(([k, m]) => {
+    if (!m) return;
+    let h = false;
+    if (is(m.project)) {
+      U[`/machines/${k}/project`] = newName;
+      h = true;
+    }
+    _entries(m.transferHistory).forEach(([i, t]) => {
+      if (!t) return;
+      if (is(t.from)) {
+        U[`/machines/${k}/transferHistory/${i}/from`] = newName;
+        h = true;
+      }
+      if (is(t.to)) {
+        U[`/machines/${k}/transferHistory/${i}/to`] = newName;
+        h = true;
+      }
+    });
+    if (h) hit('เครื่องจักร');
+  });
+  Object.entries(users).forEach(([k, u]) => {
+    const list = u && (Array.isArray(u.projects) ? u.projects : Object.values(u.projects || {}));
+    if (list && list.some(is)) {
+      U[`/users/${k}/projects`] = list.map(p => is(p) ? newName : p);
+      hit('ผู้ใช้งาน (สิทธิ์โครงการ)');
+    }
+  });
+  simple(wds, '/withdrawals', ['project', 'department'], 'ใบเบิก');
+  simple(items, '/stockItems', ['project'], 'สต๊อกหน้างาน');
+  simple(moves, '/stockMoves', ['project'], 'ประวัติรับ/เบิกสต๊อก');
+  simple(gens, '/generalRecords', ['project'], 'ข้อมูลทั่วไป');
+  simple(reqs, '/deleteRequests', ['project'], 'คำขออนุมัติ');
+  const [assets, orders] = await Promise.all([_readAll(_assetDb, '/assets'), _readAll(_assetDb, '/deliveryOrders')]);
+  Object.entries(assets).forEach(([k, a]) => {
+    if (!a) return;
+    let h = false;
+    if (is(a.site)) {
+      A[`/assets/${k}/site`] = newName;
+      h = true;
+    }
+    _entries(a.transferHistory).forEach(([i, t]) => {
+      if (!t) return;
+      if (is(t.from)) {
+        A[`/assets/${k}/transferHistory/${i}/from`] = newName;
+        h = true;
+      }
+      if (is(t.to)) {
+        A[`/assets/${k}/transferHistory/${i}/to`] = newName;
+        h = true;
+      }
+    });
+    if (h) hit('ทรัพย์สิน');
+  });
+  Object.entries(orders).forEach(([k, d]) => {
+    if (!d) return;
+    let h = false;
+    if (is(d.fromProject)) {
+      A[`/deliveryOrders/${k}/fromProject`] = newName;
+      h = true;
+    }
+    if (is(d.toProject)) {
+      A[`/deliveryOrders/${k}/toProject`] = newName;
+      h = true;
+    }
+    const lb = relabel(d.fromProjectLabel);
+    if (lb !== null) {
+      A[`/deliveryOrders/${k}/fromProjectLabel`] = lb;
+      h = true;
+    }
+    _entries(d.items).forEach(([i, it]) => {
+      if (it && is(it.from)) {
+        A[`/deliveryOrders/${k}/items/${i}/from`] = newName;
+        h = true;
+      }
+    });
+    if (h) hit('ใบส่งของ (DO)');
+  });
+  await _applyUpdates(_db, U);
+  await _applyUpdates(_assetDb, A);
+  const total = Object.values(counts).reduce((s, n) => s + n, 0);
+  return {
+    total,
+    counts
+  };
+}
+async function _cascadeMachine(id, before, after) {
+  const counts = {};
+  const oldCode = String(before && before.code || ''),
+    newCode = String(after && after.code || '');
+  const U = {},
+    A = {};
+  if (oldCode && newCode && oldCode !== newCode) {
+    const repairs = await _readAll(_db, '/repairs');
+    Object.entries(repairs).forEach(([k, r]) => {
+      if (r && !r.assetKey && String(r.machineCode || '') === oldCode) {
+        U[`/repairs/${k}/machineCode`] = newCode;
+        counts['ใบแจ้งซ่อม'] = (counts['ใบแจ้งซ่อม'] || 0) + 1;
+      }
+    });
+  }
+  const desc = {
+    assetCode: newCode,
+    name: after.name,
+    brand: after.brand,
+    model: after.model,
+    serial: after.serial
+  };
+  const orders = await _readAll(_assetDb, '/deliveryOrders');
+  Object.entries(orders).forEach(([k, d]) => {
+    let h = false;
+    _entries(d && d.items).forEach(([i, it]) => {
+      if (!it || it.kind !== 'machine' || String(it.machineId) !== String(id)) return;
+      Object.entries(desc).forEach(([f, v]) => {
+        if (v != null && String(it[f] || '') !== String(v)) {
+          A[`/deliveryOrders/${k}/items/${i}/${f}`] = String(v);
+          h = true;
+        }
+      });
+    });
+    if (h) counts['ใบส่งของ (DO)'] = (counts['ใบส่งของ (DO)'] || 0) + 1;
+  });
+  await _applyUpdates(_db, U);
+  await _applyUpdates(_assetDb, A);
+  if (oldCode !== newCode && newCode && window.__DATA && Array.isArray(window.__DATA.repairs)) {
+    window.__DATA.repairs.forEach(r => {
+      if (r && !r.assetKey && String(r.machineCode || '') === oldCode) r.machineCode = newCode;
+    });
+  }
+  return {
+    total: Object.values(counts).reduce((s, n) => s + n, 0),
+    counts
+  };
+}
+async function _cascadeAsset(key, before, after) {
+  const counts = {};
+  const U = {},
+    A = {};
+  const oldCode = String(before && (before.assetCode || before.id) || ''),
+    newCode = String(after && (after.assetCode || after.id) || '');
+  const info = ['name', 'brand', 'model', 'size', 'serial', 'ownership', 'holder'];
+  const changed = r => {
+    const out = {};
+    if (String(r.assetCode || '') !== newCode) out.assetCode = newCode;
+    if (String(r.assetName || '') !== String(after.name || '')) out.assetName = String(after.name || '');
+    if (oldCode && String(r.machineCode || '') === oldCode && newCode !== oldCode) out.machineCode = newCode;
+    info.forEach(f => {
+      if (String((r.assetInfo || {})[f] || '') !== String(after[f] || '')) out['assetInfo/' + f] = String(after[f] || '');
+    });
+    return out;
+  };
+  const repairs = await _readAll(_db, '/repairs');
+  const local = {};
+  Object.entries(repairs).forEach(([k, r]) => {
+    if (!r || r.assetKey !== key) return;
+    const ch = changed(r);
+    if (!Object.keys(ch).length) return;
+    Object.entries(ch).forEach(([f, v]) => {
+      U[`/repairs/${k}/${f}`] = v;
+    });
+    local[k] = ch;
+    counts['ใบแจ้งซ่อม'] = (counts['ใบแจ้งซ่อม'] || 0) + 1;
+  });
+  const desc = {
+    assetCode: newCode,
+    name: after.name,
+    brand: after.brand,
+    model: after.model,
+    serial: after.serial
+  };
+  const orders = await _readAll(_assetDb, '/deliveryOrders');
+  Object.entries(orders).forEach(([k, d]) => {
+    let h = false;
+    _entries(d && d.items).forEach(([i, it]) => {
+      if (!it || it.key !== key || it.kind === 'machine' || it.kind === 'custom') return;
+      Object.entries(desc).forEach(([f, v]) => {
+        if (v != null && String(it[f] || '') !== String(v)) {
+          A[`/deliveryOrders/${k}/items/${i}/${f}`] = String(v);
+          h = true;
+        }
+      });
+    });
+    if (h) counts['ใบส่งของ (DO)'] = (counts['ใบส่งของ (DO)'] || 0) + 1;
+  });
+  await _applyUpdates(_db, U);
+  await _applyUpdates(_assetDb, A);
+  if (window.__DATA && Array.isArray(window.__DATA.repairs)) {
+    window.__DATA.repairs.forEach(r => {
+      const ch = r && local[r.id];
+      if (!ch) return;
+      Object.entries(ch).forEach(([f, v]) => {
+        if (f.startsWith('assetInfo/')) {
+          r.assetInfo = {
+            ...(r.assetInfo || {}),
+            [f.slice(10)]: v
+          };
+        } else r[f] = v;
+      });
+    });
+  }
+  return {
+    total: Object.values(counts).reduce((s, n) => s + n, 0),
+    counts
+  };
+}
+window.cascadeSummary = c => c && c.total ? Object.entries(c.counts).map(([k, n]) => `${k} ${n.toLocaleString('th-TH')}`).join(' · ') : '';
 async function api(action, payload = {}) {
   switch (action) {
     case 'deleteProject':
@@ -972,9 +1241,15 @@ async function api(action, payload = {}) {
           id,
           patch
         } = payload;
+        const before = (await _db.ref('/projects/' + id).get()).val() || {};
         await _db.ref('/projects/' + id).update(patch);
+        const cascade = patch && patch.name !== undefined && String(patch.name) !== String(before.name || '') ? await _cascadeProjectRename(before.name, patch.name) : {
+          total: 0,
+          counts: {}
+        };
         return {
-          updated: true
+          updated: true,
+          cascade
         };
       }
     case 'createUser':
@@ -1101,10 +1376,21 @@ async function api(action, payload = {}) {
           delete patch.createdByName;
           delete patch.createdAt;
         }
+        const descKeys = ['code', 'name', 'brand', 'model', 'serial'];
+        const touchesDesc = patch && descKeys.some(k => patch[k] !== undefined);
+        const before = touchesDesc ? (await _db.ref('/machines/' + id).get()).val() || {} : null;
         await _db.ref('/machines/' + id).update(patch);
+        const cascade = before && descKeys.some(k => patch[k] !== undefined && String(patch[k] ?? '') !== String(before[k] ?? '')) ? await _cascadeMachine(id, before, {
+          ...before,
+          ...patch
+        }) : {
+          total: 0,
+          counts: {}
+        };
         return {
           updated: true,
-          stamp
+          stamp,
+          cascade
         };
       }
     case 'uploadPJ2Document':
@@ -1271,10 +1557,16 @@ async function api(action, payload = {}) {
         clean.quantity = Number(clean.quantity) || 0;
         clean.price = clean.price === '' || clean.price == null || isNaN(Number(clean.price)) ? '' : Math.round(Number(clean.price) * 100) / 100;
         clean.updatedAt = new Date().toISOString();
+        const prev = key ? (await ref.get()).val() || null : null;
         await ref.set(clean);
+        const cascade = prev ? await _cascadeAsset(id, prev, clean) : {
+          total: 0,
+          counts: {}
+        };
         return {
           key: id,
-          ...clean
+          ...clean,
+          cascade
         };
       }
     case 'transferAssets':
@@ -2210,7 +2502,7 @@ window.api = async function (action, payload = {}) {
   return res;
 };
 
-/* ---- block 2 (ต้นฉบับบรรทัด 2076) ---- */
+/* ---- block 2 (ต้นฉบับบรรทัด 2257) ---- */
 const STATUSES = [{
   key: "new",
   label: "ใหม่",
@@ -3094,7 +3386,7 @@ window.extractKeywords = function (text) {
   return found.concat(out);
 };
 
-/* ---- block 3 (ต้นฉบับบรรทัด 2561) ---- */
+/* ---- block 3 (ต้นฉบับบรรทัด 2742) ---- */
 const DELREQ_SEEN_KEY = "rms_delreq_seen";
 window.__DELREQ = {
   list: [],
@@ -3249,7 +3541,7 @@ window.__DELREQ = {
   }
 };
 
-/* ---- block 4 (ต้นฉบับบรรทัด 2691) ---- */
+/* ---- block 4 (ต้นฉบับบรรทัด 2872) ---- */
 const JOBALERT_ROLES = ["Admin", "Technician"];
 const JOBALERT_HOURS = [8, 11, 13, 17];
 const JOBALERT_SEEN = "rms_jobalert_seen";
@@ -3431,10 +3723,10 @@ window.__JOBALERT = {
   }
 };
 
-/* ---- block 5 (ต้นฉบับบรรทัด 2836) ---- */
+/* ---- block 5 (ต้นฉบับบรรทัด 3017) ---- */
 
 
-/* ---- block 6 (ต้นฉบับบรรทัด 2839) ---- */
+/* ---- block 6 (ต้นฉบับบรรทัด 3020) ---- */
 const FCM_VAPID_KEY = "";
 const FCM_ON_KEY = "rms_fcm_on";
 window.__FCM = {
@@ -3612,7 +3904,7 @@ window.__FCM = {
   }
 };
 
-/* ---- block 7 (ต้นฉบับบรรทัด 2966) ---- */
+/* ---- block 7 (ต้นฉบับบรรทัด 3147) ---- */
 window.NOTIFY_ROLES = ["Admin", "Technician"];
 window.askNotifyPermission = function (user) {
   try {
@@ -4473,7 +4765,7 @@ window.deleteWithApproval = async function (opts) {
   return false;
 };
 
-/* ---- block 8 (ต้นฉบับบรรทัด 3479) ---- */
+/* ---- block 8 (ต้นฉบับบรรทัด 3660) ---- */
 const DELREQ_STATUS = {
   pending: {
     label: "รออนุมัติ",
@@ -5042,7 +5334,7 @@ function DeleteApprovals({
 }
 window.DeleteApprovals = DeleteApprovals;
 
-/* ---- block 9 (ต้นฉบับบรรทัด 3745) ---- */
+/* ---- block 9 (ต้นฉบับบรรทัด 3926) ---- */
 const {
   useState,
   useEffect,
@@ -5291,7 +5583,7 @@ Object.assign(window, {
   simulate
 });
 
-/* ---- block 10 (ต้นฉบับบรรทัด 3848) ---- */
+/* ---- block 10 (ต้นฉบับบรรทัด 4029) ---- */
 function InstallAppButton() {
   const [, force] = React.useReducer(x => x + 1, 0);
   const [busy, setBusy] = React.useState(false);
@@ -5519,7 +5811,7 @@ function Login({
 }
 window.Login = Login;
 
-/* ---- block 11 (ต้นฉบับบรรทัด 4031) ---- */
+/* ---- block 11 (ต้นฉบับบรรทัด 4212) ---- */
 function sigCanvasToDataUrl(src, dropWhite) {
   const w = src.width,
     h = src.height;
@@ -6707,7 +6999,7 @@ function Sidebar({
 }
 window.Sidebar = Sidebar;
 
-/* ---- block 12 (ต้นฉบับบรรทัด 4468) ---- */
+/* ---- block 12 (ต้นฉบับบรรทัด 4649) ---- */
 function Projects({
   user
 }) {
@@ -6727,12 +7019,51 @@ function Projects({
   const save = async form => {
     try {
       if (form.id) {
-        await window.api("updateProject", {
+        const old = rows.find(x => x.id === form.id) || {};
+        const renamed = String(old.name || "") !== String(form.name || "");
+        if (renamed) {
+          const c = await Swal.fire({
+            icon: "question",
+            title: "เปลี่ยนชื่อโครงการ?",
+            html: `<b>${String(old.name || "").replace(/</g, "&lt;")}</b> → <b>${String(form.name || "").replace(/</g, "&lt;")}</b><br/><br/><span style="font-size:13px;color:#64748B">ระบบจะอัปเดตชื่อในทุกรายการที่ลิงก์อยู่ ทั้งใบแจ้งซ่อม เครื่องจักร ทรัพย์สิน ใบส่งของ ใบเบิก สต๊อก ข้อมูลทั่วไป และสิทธิ์โครงการของผู้ใช้</span>`,
+            showCancelButton: true,
+            confirmButtonText: "เปลี่ยนชื่อ",
+            cancelButtonText: "ยกเลิก",
+            confirmButtonColor: "#1E40AF"
+          });
+          if (!c.isConfirmed) return;
+          Swal.fire({
+            title: "กำลังอัปเดตข้อมูลที่ลิงก์อยู่...",
+            allowOutsideClick: false,
+            didOpen: () => Swal.showLoading()
+          });
+        }
+        const res = await window.api("updateProject", {
           id: form.id,
           patch: form
         });
         setRows(rows.map(x => x.id === form.id ? form : x));
         syncCache(all => all.map(x => x.id === form.id ? form : x));
+        if (renamed) {
+          try {
+            await window.__DATA.bootstrap();
+          } catch (e) {}
+          window.__DATA.siteStock = null;
+          window.__DATA.generalRecords = null;
+          if (!(window.__ASSETSYNC && window.__ASSETSYNC.live)) {
+            window.__DATA.assetRegistry = null;
+            window.__DATA.deliveryOrders = null;
+          }
+          window.dispatchEvent(new Event("rms-user-updated"));
+          setEdit(null);
+          const sum = window.cascadeSummary(res && res.cascade);
+          Swal.fire({
+            icon: "success",
+            title: "เปลี่ยนชื่อโครงการแล้ว",
+            html: sum ? `อัปเดตข้อมูลที่ลิงก์อยู่แล้ว<br/><span style="font-size:13px;color:#64748B">${sum}</span>` : "ไม่มีรายการอื่นที่อ้างชื่อเดิม"
+          });
+          return;
+        }
       } else {
         const nu = await window.api("createProject", {
           project: form
@@ -7344,7 +7675,7 @@ function ProjectForm({
 }
 window.Projects = Projects;
 
-/* ---- block 13 (ต้นฉบับบรรทัด 4721) ---- */
+/* ---- block 13 (ต้นฉบับบรรทัด 4922) ---- */
 window.parseLatLng = function (text) {
   const s = String(text || "").trim();
   if (!s) return null;
@@ -7716,7 +8047,7 @@ function JobCard({
     style: {
       color: "#64748B"
     }
-  }), React.createElement("span", null, r.machineCode || "—", mach ? ` · ${mach.name}` : "")), React.createElement("div", {
+  }), React.createElement("span", null, r.machineCode || "—", mach ? ` · ${mach.name}` : r.assetName ? ` · ${r.assetName}` : "")), React.createElement("div", {
     className: "row"
   }, React.createElement("i", {
     className: `fa-solid ${cat.icon}`,
@@ -7741,7 +8072,7 @@ function JobCard({
 }
 window.JobCard = JobCard;
 
-/* ---- block 14 (ต้นฉบับบรรทัด 4967) ---- */
+/* ---- block 14 (ต้นฉบับบรรทัด 5168) ---- */
 function Dashboard({
   user,
   goTo
@@ -9379,7 +9710,7 @@ function Dashboard({
 }
 window.Dashboard = Dashboard;
 
-/* ---- block 15 (ต้นฉบับบรรทัด 5627) ---- */
+/* ---- block 15 (ต้นฉบับบรรทัด 5828) ---- */
 function Repairs({
   user
 }) {
@@ -10930,6 +11261,9 @@ function RepairDetail({
   const doneCount = probs.filter(p => p.status === "done").length;
   const linkedMachine = (window.__DATA.machines || []).find(x => x.code === r.machineCode) || null;
   const machineCard = linkedMachine ? [linkedMachine.name, [linkedMachine.brand, linkedMachine.model].filter(Boolean).join(" ")].filter(Boolean).join(" · ") : "";
+  const assetInfo = r.assetKey ? r.assetInfo || {
+    name: r.assetName
+  } : null;
   return React.createElement(React.Fragment, null, React.createElement(Modal, {
     open: true,
     onClose: onClose,
@@ -11092,7 +11426,35 @@ function RepairDetail({
     className: "k"
   }, "\u0E40\u0E25\u0E02\u0E17\u0E35\u0E48\u0E44\u0E0B\u0E15\u0E4C\u0E07\u0E32\u0E19"), React.createElement("div", {
     className: "v mono"
-  }, r.siteId || "—")), React.createElement("div", null, React.createElement("div", {
+  }, r.siteId || "—")), assetInfo ? React.createElement("div", null, React.createElement("div", {
+    className: "k"
+  }, "\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19 (\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19)"), React.createElement("div", {
+    className: "v"
+  }, React.createElement("span", {
+    style: {
+      display: "inline-flex",
+      alignItems: "center",
+      gap: 6,
+      padding: "3px 10px",
+      borderRadius: 7,
+      background: "#F5F3FF",
+      border: "1px solid #DDD6FE",
+      color: "#6D28D9",
+      fontFamily: "JetBrains Mono,monospace",
+      fontSize: 12.5
+    }
+  }, React.createElement("i", {
+    className: "fa-solid fa-boxes-stacked",
+    style: {
+      fontSize: 11
+    }
+  }), r.assetCode || r.machineCode || "—"), React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "var(--muted)",
+      marginTop: 4
+    }
+  }, [assetInfo.name, [assetInfo.brand, assetInfo.model].filter(Boolean).join(" "), assetInfo.serial ? `S/N ${assetInfo.serial}` : ""].filter(Boolean).join(" · ")))) : React.createElement("div", null, React.createElement("div", {
     className: "k"
   }, "\u0E23\u0E2B\u0E31\u0E2A\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23"), React.createElement("div", {
     className: "v"
@@ -11562,8 +11924,12 @@ function repairReporterSigner(r) {
 }
 window.buildRepairFormDoc = function (r, user) {
   const esc = s => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const m = (window.__DATA.machines || []).find(x => x.code === r.machineCode) || {};
-  const cat = window.getCategory && window.getCategory(r.categoryId) || {};
+  const m = (window.__DATA.machines || []).find(x => x.code === r.machineCode) || (r.assetKey ? r.assetInfo || {} : {});
+  const cat0 = window.getCategory && window.getCategory(r.categoryId) || {};
+  const cat = r.assetKey ? {
+    ...cat0,
+    name: [r.assetName, "(ทะเบียนทรัพย์สิน)"].filter(Boolean).join(" ")
+  } : cat0;
   const probs = window.getProblems(r);
   const fmtDate = d => {
     if (!d) return "";
@@ -12635,7 +13001,7 @@ window.RepairDetail = RepairDetail;
 window.EditRepairModal = EditRepairModal;
 window.AssessModal = AssessModal;
 
-/* ---- block 16 (ต้นฉบับบรรทัด 6841) ---- */
+/* ---- block 16 (ต้นฉบับบรรทัด 7049) ---- */
 function Users({
   user
 }) {
@@ -13207,7 +13573,7 @@ function UserForm({
 }
 window.Users = Users;
 
-/* ---- block 17 (ต้นฉบับบรรทัด 7025) ---- */
+/* ---- block 17 (ต้นฉบับบรรทัด 7233) ---- */
 function Categories({
   user
 }) {
@@ -13470,7 +13836,7 @@ function CatForm({
 }
 window.Categories = Categories;
 
-/* ---- block 18 (ต้นฉบับบรรทัด 7113) ---- */
+/* ---- block 18 (ต้นฉบับบรรทัด 7321) ---- */
 function gdriveThumb(url, sz = 600) {
   if (!url) return null;
   let m = url.match(/\/d\/([a-zA-Z0-9_-]+)/);
@@ -14391,6 +14757,20 @@ function Machines({
         };
         setRows(rows.map(x => x.id === form.id ? saved : x));
         syncCache(all => all.map(x => x.id === form.id ? saved : x));
+        const sum = window.cascadeSummary(res && res.cascade);
+        if (sum) {
+          setEdit(null);
+          Swal.fire({
+            icon: "success",
+            title: "บันทึกสำเร็จ",
+            text: `อัปเดตข้อมูลที่ลิงก์อยู่แล้ว: ${sum}`,
+            timer: 3500,
+            showConfirmButton: false,
+            toast: true,
+            position: "top-end"
+          });
+          return;
+        }
       } else {
         const nu = await window.api("createMachine", {
           m: form,
@@ -16686,7 +17066,7 @@ function MachineDetail({
 }
 window.Machines = Machines;
 
-/* ---- block 19 (ต้นฉบับบรรทัด 8120) ---- */
+/* ---- block 19 (ต้นฉบับบรรทัด 8330) ---- */
 function WithdrawalLogo() {
   return React.createElement("svg", {
     className: "paper-logo",
@@ -20852,7 +21232,7 @@ function MachineTransferHistory({
   }, "\u0E44\u0E21\u0E48\u0E1E\u0E1A\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22"), React.createElement("div", null, "\u0E22\u0E31\u0E07\u0E44\u0E21\u0E48\u0E21\u0E35\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23\u0E23\u0E30\u0E2B\u0E27\u0E48\u0E32\u0E07\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23"))))))));
 }
 
-/* ---- block 20 (ต้นฉบับบรรทัด 9482) ---- */
+/* ---- block 20 (ต้นฉบับบรรทัด 9692) ---- */
 function ReporterDashboard({
   user,
   goTo
@@ -21021,6 +21401,7 @@ function NewRequest({
     project: initProject,
     subSite: "",
     machineCode: "",
+    assetKey: "",
     siteId: "",
     odometerKm: "",
     hourMeter: "",
@@ -21032,6 +21413,59 @@ function NewRequest({
     photos: []
   });
   const [loading, setLoading] = React.useState(false);
+  const ASSET_CAT = "__asset";
+  const isAsset = f.categoryId === ASSET_CAT;
+  const [assets, setAssets] = React.useState(() => window.__ASSETSYNC && window.__ASSETSYNC.assets || window.__DATA.assetRegistry || null);
+  const [assetQ, setAssetQ] = React.useState("");
+  const [assetAll, setAssetAll] = React.useState(false);
+  React.useEffect(() => {
+    if (!isAsset) return;
+    const unsub = window.__ASSETSYNC.subscribe(kind => {
+      if (kind === "assets" && window.__ASSETSYNC.assets) setAssets(window.__ASSETSYNC.assets);
+    });
+    if (!assets) window.api("loadAssetRegistry").then(list => setAssets(prev => prev || list.sort((a, b) => String(a.assetCode || "").localeCompare(String(b.assetCode || ""), "th")))).catch(err => {
+      setAssets(prev => prev || []);
+      Swal.fire({
+        icon: "error",
+        title: "โหลดทะเบียนทรัพย์สินไม่สำเร็จ",
+        text: err.message
+      });
+    });
+    return unsub;
+  }, [isAsset]);
+  const projectAssets = React.useMemo(() => {
+    if (!isAsset || !assets) return [];
+    return assets.filter(a => {
+      if (a.quantity != null && a.quantity !== "" && Number(a.quantity) <= 0) return false;
+      if (assetAll) return true;
+      if (a.site !== f.project) return false;
+      if (f.subSite && (a.subSite || "") && a.subSite !== f.subSite) return false;
+      return true;
+    });
+  }, [isAsset, assets, f.project, f.subSite, assetAll]);
+  const shownAssets = React.useMemo(() => {
+    const kw = assetQ.trim().toLowerCase();
+    const list = !kw ? projectAssets : projectAssets.filter(a => [a.assetCode, a.id, a.name, a.brand, a.model, a.serial, a.size, a.site, a.subSite, a.holder].some(v => String(v || "").toLowerCase().includes(kw)));
+    return list.slice(0, 300);
+  }, [projectAssets, assetQ]);
+  const selAsset = isAsset && f.assetKey ? (assets || []).find(a => a.key === f.assetKey) : null;
+  const otherCategoryId = React.useMemo(() => {
+    const c = (window.__DATA.categories || []).find(c => /อื่น/.test(String(c.name || "")));
+    return c ? c.id : "";
+  }, []);
+  const onAssetChange = key => setF(prev => {
+    const a = (assets || []).find(x => x.key === key);
+    return {
+      ...prev,
+      assetKey: key,
+      machineCode: a ? String(a.assetCode || a.id || "") : "",
+      subSite: prev.subSite || a && a.site === prev.project && a.subSite || "",
+      hourMeter: "",
+      odometerKm: "",
+      driverName: ""
+    };
+  });
+  const picked = isAsset ? !!f.assetKey : !!f.machineCode;
   const projectMachines = React.useMemo(() => {
     if (!f.project) return [];
     return (window.__DATA.machines || []).filter(m => {
@@ -21054,18 +21488,24 @@ function NewRequest({
     subSite: "",
     categoryId: "",
     machineCode: "",
+    assetKey: "",
     placeOnsite: !prev.placeOnsite || prev.placeOnsite === prev.project ? p : prev.placeOnsite
   }));
   const onSubSiteChange = s => setF(prev => ({
     ...prev,
     subSite: s,
-    machineCode: ""
+    machineCode: "",
+    assetKey: ""
   }));
-  const onCategoryChange = cid => setF(prev => ({
-    ...prev,
-    categoryId: cid,
-    machineCode: ""
-  }));
+  const onCategoryChange = cid => {
+    setAssetQ("");
+    setF(prev => ({
+      ...prev,
+      categoryId: cid,
+      machineCode: "",
+      assetKey: ""
+    }));
+  };
   const onMachineChange = code => setF(prev => {
     const sel = projectMachines.find(m => m.code === code);
     return {
@@ -21091,6 +21531,14 @@ function NewRequest({
         icon: "warning",
         title: "กรอกข้อมูลไม่ครบ",
         text: "กรุณาเลือกหมวดหมู่"
+      });
+      return;
+    }
+    if (isAsset && !f.assetKey) {
+      Swal.fire({
+        icon: "warning",
+        title: "กรอกข้อมูลไม่ครบ",
+        text: "กรุณาเลือกรายการจากทะเบียนทรัพย์สิน"
       });
       return;
     }
@@ -21123,7 +21571,7 @@ function NewRequest({
         })),
         project: f.project,
         subSite: f.subSite || "",
-        categoryId: f.categoryId,
+        categoryId: isAsset ? otherCategoryId : f.categoryId,
         status: "new",
         reporterId: user.id,
         reporterName: user.name,
@@ -21137,6 +21585,23 @@ function NewRequest({
         photos: (f.photos || []).filter(Boolean),
         createdAt
       };
+      if (isAsset && selAsset) {
+        repair.source = "asset";
+        repair.assetKey = selAsset.key;
+        repair.assetCode = String(selAsset.assetCode || selAsset.id || "");
+        repair.assetName = String(selAsset.name || "");
+        repair.assetInfo = {
+          name: String(selAsset.name || ""),
+          brand: String(selAsset.brand || ""),
+          model: String(selAsset.model || ""),
+          size: String(selAsset.size || ""),
+          serial: String(selAsset.serial || ""),
+          ownership: String(selAsset.ownership || ""),
+          holder: String(selAsset.holder || ""),
+          site: String(selAsset.site || ""),
+          subSite: String(selAsset.subSite || "")
+        };
+      }
       const saved = await window.api("createRepair", {
         repair
       });
@@ -21196,14 +21661,14 @@ function NewRequest({
     disabled: !f.project
   }, {
     n: 3,
-    l: "เลือกเครื่องจักร",
-    done: !!f.machineCode,
+    l: isAsset ? "เลือกทรัพย์สิน" : "เลือกเครื่องจักร",
+    done: picked,
     disabled: !f.categoryId
   }, {
     n: 4,
     l: "รายละเอียดอาการ",
     done: (f.title || "").split("\n").some(s => s.trim()),
-    disabled: !f.machineCode
+    disabled: !picked
   }].map(s => React.createElement("div", {
     key: s.n,
     style: {
@@ -21299,9 +21764,166 @@ function NewRequest({
   }, !f.project ? "— กรุณาเลือกโครงการก่อน —" : projectCategories.length === 0 ? "— ไม่พบหมวดหมู่ในโครงการนี้ —" : "— เลือกหมวดหมู่ —"), projectCategories.map(c => React.createElement("option", {
     key: c.id,
     value: c.id
-  }, c.name))), f.project && projectCategories.length > 0 && React.createElement("div", {
+  }, c.name)), f.project && React.createElement("option", {
+    value: ASSET_CAT
+  }, "\u0E2D\u0E37\u0E48\u0E19 \u0E46 \u2014 \u0E40\u0E25\u0E37\u0E2D\u0E01\u0E08\u0E32\u0E01\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19")), f.project && !isAsset && React.createElement("div", {
     className: "hint"
-  }, "\u0E1E\u0E1A ", projectCategories.length, " \u0E2B\u0E21\u0E27\u0E14\u0E2B\u0E21\u0E39\u0E48\u0E43\u0E19\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23 \"", f.project, "\"")), React.createElement("div", {
+  }, projectCategories.length > 0 ? `พบ ${projectCategories.length} หมวดหมู่ในโครงการ "${f.project}" · ` : "", "\u0E02\u0E2D\u0E07\u0E17\u0E35\u0E48\u0E44\u0E21\u0E48\u0E2D\u0E22\u0E39\u0E48\u0E43\u0E19\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23 \u0E40\u0E25\u0E37\u0E2D\u0E01 \"\u0E2D\u0E37\u0E48\u0E19 \u0E46\" \u0E40\u0E1E\u0E37\u0E48\u0E2D\u0E41\u0E08\u0E49\u0E07\u0E0B\u0E48\u0E2D\u0E21\u0E08\u0E32\u0E01\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19"), isAsset && React.createElement("div", {
+    className: "hint"
+  }, React.createElement("i", {
+    className: "fa-solid fa-boxes-stacked",
+    style: {
+      marginRight: 5
+    }
+  }), "\u0E14\u0E36\u0E07\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23\u0E08\u0E32\u0E01\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19 \xB7 \u0E43\u0E1A\u0E41\u0E08\u0E49\u0E07\u0E0B\u0E48\u0E2D\u0E21\u0E08\u0E30\u0E25\u0E07\u0E2B\u0E21\u0E27\u0E14 \"", (window.getCategory(otherCategoryId) || {}).name && otherCategoryId ? window.getCategory(otherCategoryId).name : "อื่น ๆ", "\"")), isAsset ? React.createElement("div", {
+    className: "form-field full"
+  }, React.createElement("label", null, React.createElement("span", {
+    style: {
+      display: "inline-flex",
+      alignItems: "center",
+      gap: 6
+    }
+  }, React.createElement("span", {
+    style: {
+      width: 20,
+      height: 20,
+      borderRadius: "50%",
+      background: "var(--primary)",
+      color: "#fff",
+      fontSize: 11,
+      display: "inline-grid",
+      placeItems: "center",
+      fontWeight: 600
+    }
+  }, "3"), "\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19 (\u0E08\u0E32\u0E01\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19) *")), !assets ? React.createElement("div", {
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 8,
+      color: "var(--muted)",
+      fontSize: 13,
+      padding: "8px 0"
+    }
+  }, React.createElement("div", {
+    className: "spinner",
+    style: {
+      width: 16,
+      height: 16,
+      borderWidth: 2
+    }
+  }), "\u0E01\u0E33\u0E25\u0E31\u0E07\u0E42\u0E2B\u0E25\u0E14\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19...") : React.createElement(React.Fragment, null, React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 8,
+      flexWrap: "wrap",
+      marginBottom: 8
+    }
+  }, React.createElement("input", {
+    value: assetQ,
+    onChange: e => setAssetQ(e.target.value),
+    placeholder: "\u0E04\u0E49\u0E19\u0E2B\u0E32 \u0E23\u0E2B\u0E31\u0E2A / \u0E0A\u0E37\u0E48\u0E2D / \u0E22\u0E35\u0E48\u0E2B\u0E49\u0E2D / \u0E23\u0E38\u0E48\u0E19 / Serial...",
+    style: {
+      flex: "1 1 220px",
+      minWidth: 0
+    }
+  }), React.createElement("label", {
+    style: {
+      display: "inline-flex",
+      alignItems: "center",
+      gap: 6,
+      margin: 0,
+      fontWeight: 400,
+      fontSize: 13,
+      whiteSpace: "nowrap"
+    }
+  }, React.createElement("input", {
+    type: "checkbox",
+    checked: assetAll,
+    onChange: e => {
+      setAssetAll(e.target.checked);
+      setF(prev => ({
+        ...prev,
+        assetKey: "",
+        machineCode: ""
+      }));
+    },
+    style: {
+      width: "auto",
+      margin: 0
+    }
+  }), "\u0E41\u0E2A\u0E14\u0E07\u0E17\u0E38\u0E01\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23")), React.createElement("select", {
+    value: f.assetKey,
+    onChange: e => onAssetChange(e.target.value)
+  }, React.createElement("option", {
+    value: ""
+  }, projectAssets.length === 0 ? assetAll ? "— ไม่พบทรัพย์สิน —" : "— ไม่พบทรัพย์สินในโครงการนี้ —" : shownAssets.length === 0 ? "— ไม่พบรายการที่ค้นหา —" : `— เลือกทรัพย์สิน (${shownAssets.length}${projectAssets.length > shownAssets.length ? ` จาก ${projectAssets.length}` : ""}) —`), selAsset && !shownAssets.some(a => a.key === selAsset.key) && React.createElement("option", {
+    value: selAsset.key
+  }, selAsset.assetCode || selAsset.id || "-", " \u2014 ", selAsset.name), shownAssets.map(a => React.createElement("option", {
+    key: a.key,
+    value: a.key
+  }, a.assetCode || a.id || "-", " \u2014 ", a.name || "(ไม่มีชื่อ)", a.brand ? ` (${a.brand}${a.model ? ` ${a.model}` : ""})` : "", a.serial ? ` · S/N ${a.serial}` : "", assetAll && a.site ? ` · ${window.projectShort(a.site)}` : ""))), React.createElement("div", {
+    className: "hint"
+  }, assetAll ? "แสดงทรัพย์สินทุกโครงการ" : `ทรัพย์สินที่อยู่ในโครงการ "${f.project}"${f.subSite ? ` · ไซต์ ${f.subSite}` : ""}`, " \xB7 \u0E44\u0E21\u0E48\u0E1E\u0E1A\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23? \u0E15\u0E34\u0E4A\u0E01 \"\u0E41\u0E2A\u0E14\u0E07\u0E17\u0E38\u0E01\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23\""), selAsset && React.createElement("div", {
+    style: {
+      marginTop: 8,
+      display: "flex",
+      flexWrap: "wrap",
+      gap: 8,
+      padding: "9px 12px",
+      background: "#F5F3FF",
+      border: "1px solid #DDD6FE",
+      borderRadius: 8,
+      fontSize: 13
+    }
+  }, React.createElement("span", null, React.createElement("span", {
+    style: {
+      color: "var(--muted)"
+    }
+  }, "\u0E23\u0E2B\u0E31\u0E2A:"), " ", React.createElement("span", {
+    className: "mono"
+  }, selAsset.assetCode || selAsset.id || "—")), React.createElement("span", {
+    style: {
+      color: "var(--line)"
+    }
+  }, "\xB7"), React.createElement("span", null, React.createElement("span", {
+    style: {
+      color: "var(--muted)"
+    }
+  }, "\u0E0A\u0E37\u0E48\u0E2D:"), " ", selAsset.name || "—"), selAsset.brand && React.createElement(React.Fragment, null, React.createElement("span", {
+    style: {
+      color: "var(--line)"
+    }
+  }, "\xB7"), React.createElement("span", null, React.createElement("span", {
+    style: {
+      color: "var(--muted)"
+    }
+  }, "\u0E22\u0E35\u0E48\u0E2B\u0E49\u0E2D:"), " ", selAsset.brand, selAsset.model ? ` ${selAsset.model}` : "")), selAsset.serial && React.createElement(React.Fragment, null, React.createElement("span", {
+    style: {
+      color: "var(--line)"
+    }
+  }, "\xB7"), React.createElement("span", null, React.createElement("span", {
+    style: {
+      color: "var(--muted)"
+    }
+  }, "S/N:"), " ", React.createElement("span", {
+    className: "mono"
+  }, selAsset.serial))), selAsset.site && React.createElement(React.Fragment, null, React.createElement("span", {
+    style: {
+      color: "var(--line)"
+    }
+  }, "\xB7"), React.createElement("span", null, React.createElement("span", {
+    style: {
+      color: "var(--muted)"
+    }
+  }, "\u0E2D\u0E22\u0E39\u0E48\u0E17\u0E35\u0E48:"), " ", window.projectShort(selAsset.site), selAsset.subSite ? ` · ${selAsset.subSite}` : "")), selAsset.holder && React.createElement(React.Fragment, null, React.createElement("span", {
+    style: {
+      color: "var(--line)"
+    }
+  }, "\xB7"), React.createElement("span", null, React.createElement("span", {
+    style: {
+      color: "var(--muted)"
+    }
+  }, "\u0E1C\u0E39\u0E49\u0E16\u0E37\u0E2D\u0E04\u0E23\u0E2D\u0E07:"), " ", selAsset.holder))))) : React.createElement("div", {
     className: "form-field full"
   }, React.createElement("label", null, React.createElement("span", {
     style: {
@@ -21378,8 +22000,8 @@ function NewRequest({
   })()), React.createElement("div", {
     className: "form-field full",
     style: {
-      opacity: f.machineCode ? 1 : 0.5,
-      pointerEvents: f.machineCode ? "auto" : "none"
+      opacity: picked ? 1 : 0.5,
+      pointerEvents: picked ? "auto" : "none"
     }
   }, React.createElement("label", null, React.createElement("i", {
     className: "fa-solid fa-gauge",
@@ -21443,8 +22065,8 @@ function NewRequest({
   }, "\u0E44\u0E21\u0E48\u0E1A\u0E31\u0E07\u0E04\u0E31\u0E1A \xB7 \u0E23\u0E30\u0E1A\u0E1A\u0E40\u0E15\u0E34\u0E21\u0E40\u0E25\u0E02\u0E0A\u0E31\u0E48\u0E27\u0E42\u0E21\u0E07\u0E41\u0E25\u0E30\u0E0A\u0E37\u0E48\u0E2D\u0E04\u0E19\u0E02\u0E31\u0E1A\u0E08\u0E32\u0E01\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23\u0E43\u0E2B\u0E49 \u0E41\u0E01\u0E49\u0E43\u0E2B\u0E49\u0E15\u0E23\u0E07\u0E01\u0E31\u0E1A\u0E2B\u0E19\u0E49\u0E32\u0E07\u0E32\u0E19\u0E44\u0E14\u0E49")), React.createElement("div", {
     className: "form-field full",
     style: {
-      opacity: f.machineCode ? 1 : 0.5,
-      pointerEvents: f.machineCode ? "auto" : "none"
+      opacity: picked ? 1 : 0.5,
+      pointerEvents: picked ? "auto" : "none"
     }
   }, React.createElement("label", null, "\u0E2D\u0E32\u0E01\u0E32\u0E23/\u0E1B\u0E31\u0E0D\u0E2B\u0E32 * ", React.createElement("span", {
     style: {
@@ -21481,8 +22103,8 @@ function NewRequest({
   })), React.createElement("div", {
     className: "form-field full",
     style: {
-      opacity: f.machineCode ? 1 : 0.5,
-      pointerEvents: f.machineCode ? "auto" : "none"
+      opacity: picked ? 1 : 0.5,
+      pointerEvents: picked ? "auto" : "none"
     }
   }, React.createElement("label", null, "\u0E40\u0E25\u0E02\u0E17\u0E35\u0E48\u0E43\u0E1A\u0E41\u0E08\u0E49\u0E07\u0E0B\u0E48\u0E2D\u0E21 (\u0E17\u0E35\u0E48\u0E44\u0E0B\u0E15\u0E4C\u0E07\u0E32\u0E19)"), React.createElement("input", {
     value: f.siteId,
@@ -21496,8 +22118,8 @@ function NewRequest({
   }, "\u0E44\u0E21\u0E48\u0E1A\u0E31\u0E07\u0E04\u0E31\u0E1A \xB7 \u0E01\u0E23\u0E2D\u0E01\u0E40\u0E25\u0E02\u0E17\u0E35\u0E48\u0E08\u0E32\u0E01\u0E43\u0E1A\u0E07\u0E32\u0E19\u0E08\u0E23\u0E34\u0E07\u0E17\u0E35\u0E48\u0E44\u0E0B\u0E15\u0E4C")), React.createElement("div", {
     className: "form-field full",
     style: {
-      opacity: f.machineCode ? 1 : 0.5,
-      pointerEvents: f.machineCode ? "auto" : "none"
+      opacity: picked ? 1 : 0.5,
+      pointerEvents: picked ? "auto" : "none"
     }
   }, React.createElement("label", null, React.createElement("i", {
     className: "fa-solid fa-calendar-day",
@@ -21517,8 +22139,8 @@ function NewRequest({
   }, "\u0E23\u0E30\u0E1A\u0E1A\u0E40\u0E15\u0E34\u0E21\u0E27\u0E31\u0E19\u0E17\u0E35\u0E48\u0E1B\u0E31\u0E08\u0E08\u0E38\u0E1A\u0E31\u0E19\u0E43\u0E2B\u0E49 \xB7 \u0E41\u0E01\u0E49\u0E44\u0E02\u0E44\u0E14\u0E49")), React.createElement("div", {
     className: "form-field full",
     style: {
-      opacity: f.machineCode ? 1 : 0.5,
-      pointerEvents: f.machineCode ? "auto" : "none"
+      opacity: picked ? 1 : 0.5,
+      pointerEvents: picked ? "auto" : "none"
     }
   }, React.createElement("label", null, React.createElement("i", {
     className: "fa-solid fa-location-dot",
@@ -21952,7 +22574,7 @@ Object.assign(window, {
   MyRepairs
 });
 
-/* ---- block 21 (ต้นฉบับบรรทัด 9789) ---- */
+/* ---- block 21 (ต้นฉบับบรรทัด 10083) ---- */
 const ASSET_NO_NAME = "— ไม่ระบุชื่อ —";
 const fmtQtyUnits = byUnit => Object.entries(byUnit).map(([u, n]) => `${n.toLocaleString("th-TH")}${u ? " " + u : ""}`).join(" + ") || "0";
 function summarizeAssetsByName(list) {
@@ -22464,12 +23086,15 @@ function AssetRegistry({
       by: user.name
     });
     const base = rows || [];
+    const sum = window.cascadeSummary(saved && saved.cascade);
+    delete saved.cascade;
     commit(base.some(x => x.key === saved.key) ? base.map(x => x.key === saved.key ? saved : x) : base.concat([saved]));
     setEdit(null);
     Swal.fire({
       icon: "success",
       title: form.key ? "บันทึกการแก้ไขแล้ว" : "เพิ่มทรัพย์สินแล้ว",
-      timer: 1400,
+      text: sum ? `อัปเดตข้อมูลที่ลิงก์อยู่แล้ว: ${sum}` : undefined,
+      timer: sum ? 3500 : 1400,
       showConfirmButton: false,
       toast: true,
       position: "top-end"
@@ -25100,7 +25725,7 @@ function DeliveryOrderEdit({
 window.AssetRegistry = AssetRegistry;
 window.DeliveryOrders = DeliveryOrders;
 
-/* ---- block 22 (ต้นฉบับบรรทัด 11261) ---- */
+/* ---- block 22 (ต้นฉบับบรรทัด 11557) ---- */
 const PIN_LEN = 6;
 const PIN_MAX_FAIL = 5;
 const PIN_GRACE_MS = 60 * 1000;
@@ -25574,7 +26199,7 @@ function PinSetupModal({
 window.PinLockScreen = PinLockScreen;
 window.PinSetupModal = PinSetupModal;
 
-/* ---- block 23 (ต้นฉบับบรรทัด 11597) ---- */
+/* ---- block 23 (ต้นฉบับบรรทัด 11893) ---- */
 function Permissions({
   user
 }) {
@@ -26194,7 +26819,7 @@ function Permissions({
 }
 window.Permissions = Permissions;
 
-/* ---- block 24 (ต้นฉบับบรรทัด 11950) ---- */
+/* ---- block 24 (ต้นฉบับบรรทัด 12246) ---- */
 function WorkspacePicker({
   user,
   onContinue,
