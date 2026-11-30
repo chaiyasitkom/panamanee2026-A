@@ -2359,6 +2359,7 @@ window.APP_FEATURES = [
   // ── งานซ่อม ──
   { key:"dashboard",        sys:"repairs", group:"งานซ่อม",        label:"แดชบอร์ด",              icon:"fa-gauge-high",        roles:["Admin","Director","Officer","Engineer","Technician","Safety Officer","Reporter"] },
   { key:"repairs",          sys:"repairs", group:"งานซ่อม",        label:"รายการแจ้งซ่อม",        icon:"fa-clipboard-list",    roles:["Admin","Director","Officer","Engineer","Technician","Safety Officer"] },
+  { key:"repair-backlog",   sys:"repairs", group:"งานซ่อม",        label:"สรุปรายการซ่อมค้างแต่ละคัน", icon:"fa-truck-front", roles:["Admin","Director","Officer","Engineer","Technician","Safety Officer","Reporter"], addedLater:true },
   { key:"spare-parts",      sys:"repairs", group:"งานซ่อม",        label:"อะไหล่ที่ใช้ซ่อม",       icon:"fa-box-open",          roles:["Admin","Director","Officer","Engineer","Technician","Safety Officer","Reporter"] },
   { key:"r-dashboard",      sys:"repairs", group:"งานซ่อม",        label:"สรุปงานของฉัน",         icon:"fa-chart-pie",         roles:["Admin","Director","Officer","Engineer","Technician","Reporter"] },
   { key:"r-new",            sys:"repairs", group:"งานซ่อม",        label:"แจ้งซ่อมใหม่",           icon:"fa-circle-plus",       roles:["Admin","Director","Officer","Engineer","Technician","Safety Officer","Reporter"] },
@@ -2387,7 +2388,7 @@ window.APP_FEATURES = [
 
 // หน้าที่อยู่ในแต่ละระบบงาน (หน้า "การแจ้งเตือน" เปิดได้จากทุกระบบ จึงไม่อยู่ในนี้)
 window.SYSTEM_PAGES = {
-  repairs: ["dashboard","repairs","spare-parts","pm-plan","machines","r-dashboard","r-new","r-mine"],
+  repairs: ["dashboard","repairs","repair-backlog","spare-parts","pm-plan","machines","r-dashboard","r-new","r-mine"],
   assets:  ["machines","pm-plan","asset-registry","asset-do","doc-pj2","transfer-history"],
   consume: ["withdrawals","withdrawal-pending","site-stock"],
   manage:  ["projects","users","categories","login-logs","permissions"],
@@ -4519,6 +4520,7 @@ function Sidebar({user,active,onNav,onLogout,open,onClose,pinOn,onOpenPin,onLock
   const adminNav = [
     { key:"dashboard", icon:"fa-gauge-high", label:"แดชบอร์ด" },
     { key:"repairs", icon:"fa-clipboard-list", label:"รายการแจ้งซ่อม", badge: window.__DATA.repairs.filter(r=>["new","assess"].includes(r.status)).length },
+    { key:"repair-backlog", icon:"fa-truck-front", label:"สรุปรายการซ่อมค้างแต่ละคัน" },
     { key:"spare-parts", icon:"fa-box-open", label:"อะไหล่ที่ใช้ซ่อม" },
     { key:"pm-plan", icon:"fa-calendar-check", label:"แผนบำรุงรักษา (PM)" },
     { key:"machines", icon:"fa-industry", label:"ทะเบียนเครื่องจักร" },
@@ -4534,6 +4536,7 @@ function Sidebar({user,active,onNav,onLogout,open,onClose,pinOn,onOpenPin,onLock
   const techNav = [
     { key:"dashboard", icon:"fa-gauge-high", label:"แดชบอร์ด" },
     { key:"repairs", icon:"fa-clipboard-list", label:"งานที่รับผิดชอบ" },
+    { key:"repair-backlog", icon:"fa-truck-front", label:"สรุปรายการซ่อมค้างแต่ละคัน" },
     { key:"spare-parts", icon:"fa-box-open", label:"อะไหล่ที่ใช้ซ่อม" },
     { key:"pm-plan", icon:"fa-calendar-check", label:"แผนบำรุงรักษา (PM)" },
     { key:"machines", icon:"fa-industry", label:"ทะเบียนเครื่องจักร" },
@@ -4543,6 +4546,7 @@ function Sidebar({user,active,onNav,onLogout,open,onClose,pinOn,onOpenPin,onLock
     { key:"r-dashboard", icon:"fa-chart-pie", label:"สรุปงานของฉัน" },
     { key:"r-new", icon:"fa-circle-plus", label:"แจ้งซ่อมใหม่" },
     { key:"r-mine", icon:"fa-clipboard-check", label:"ติดตามสถานะ" },
+    { key:"repair-backlog", icon:"fa-truck-front", label:"สรุปรายการซ่อมค้างแต่ละคัน" },
     // สองหน้านี้เปิดให้ผู้แจ้งดูอย่างเดียว (ปุ่มเพิ่ม/แก้ไขยังคุมด้วย role เหมือนเดิม)
     { key:"machines", icon:"fa-industry", label:"ทะเบียนเครื่องจักร" },
     { key:"spare-parts", icon:"fa-box-open", label:"อะไหล่ที่ใช้ซ่อม" },
@@ -4551,6 +4555,7 @@ function Sidebar({user,active,onNav,onLogout,open,onClose,pinOn,onOpenPin,onLock
   const safetyNav = [
     { key:"dashboard", icon:"fa-gauge-high", label:"แดชบอร์ด" },
     { key:"repairs", icon:"fa-clipboard-list", label:"รายการแจ้งซ่อม" },
+    { key:"repair-backlog", icon:"fa-truck-front", label:"สรุปรายการซ่อมค้างแต่ละคัน" },
     { key:"r-new", icon:"fa-circle-plus", label:"แจ้งซ่อมใหม่" },
     { key:"spare-parts", icon:"fa-box-open", label:"อะไหล่ที่ใช้ซ่อม" },
     { key:"pm-plan", icon:"fa-calendar-check", label:"แผนบำรุงรักษา (PM)" },
@@ -12676,6 +12681,305 @@ function SpareParts({user}){
 }
 window.SpareParts = SpareParts;
 
+// ===== สรุปรายการซ่อมค้างแต่ละคัน =====
+// รวมใบแจ้งซ่อมที่ยังไม่ปิด (ไม่ใช่ เสร็จสมบูรณ์ / ยกเลิก) ของเครื่องเดียวกันไว้ในการ์ดเดียว
+// เครื่องจักรจับคู่ด้วยรหัสเครื่อง · ของจากทะเบียนทรัพย์สินจับคู่ด้วย assetKey · ใบที่ไม่ระบุเครื่องรวมไว้กลุ่มท้ายสุด
+function RepairBacklog({user}){
+  const [q,setQ] = React.useState("");
+  const [proj,setProj] = React.useState("");
+  const [st,setSt] = React.useState("");
+  const [sort,setSort] = React.useState("count");      // count | oldest | code
+  const [closed,setClosed] = React.useState({});       // การ์ดที่ย่อไว้
+  const [detail,setDetail] = React.useState(null);
+  const [tick,setTick] = React.useState(0);             // เปลี่ยนสถานะในหน้ารายละเอียดแล้วคำนวณใหม่
+  const projects = window.userProjects(user);
+  const openStatuses = (window.__DATA.statuses||[]).filter(s=>s.key!=="done" && s.key!=="cancel");
+  const dayMs = 86400000;
+  const daysOf = (d)=> { const t = new Date(d).getTime(); return isNaN(t) ? 0 : Math.max(0, Math.floor((Date.now()-t)/dayMs)); };
+  const ageColor = (n)=> n>30 ? "#DC2626" : n>7 ? "#D97706" : "#047857";
+  const BLANK_ROWS = 6;   // แถวว่างท้ายแต่ละคัน ไว้พิมพ์ออกมาเขียนบันทึกเพิ่มด้วยมือ
+
+  const groups = React.useMemo(()=>{
+    const machines = window.__DATA.machines||[];
+    const pending = window.filterByUserProjects(user, window.__DATA.repairs||[], "project")
+      .filter(r=>r && r.status!=="done" && r.status!=="cancel");
+    const map = new Map();
+    pending.forEach(r=>{
+      const key = r.assetKey ? "A:"+r.assetKey : r.machineCode ? "M:"+r.machineCode : "N:";
+      if(!map.has(key)){
+        const m = !r.assetKey && r.machineCode ? machines.find(x=>x.code===r.machineCode) : null;
+        const ai = r.assetInfo || {};
+        map.set(key, {
+          key, none:key==="N:", isAsset:!!r.assetKey,
+          code: r.assetKey ? (r.assetCode||r.machineCode||"") : (r.machineCode||""),
+          name: m ? (m.name||"") : (r.assetName||ai.name||""),
+          sub: m ? [m.brand,m.model].filter(Boolean).join(" ") : [ai.brand,ai.model].filter(Boolean).join(" "),
+          serial: m ? (m.serial||"") : (ai.serial||""),
+          project: m ? (m.project||"") : "",
+          driver: m ? (m.driverName||"") : "",
+          repairs: [],
+        });
+      }
+      map.get(key).repairs.push(r);
+    });
+    return [...map.values()].map(g=>{
+      g.repairs.sort((a,b)=>new Date(a.createdAt)-new Date(b.createdAt));   // ใบเก่าสุดขึ้นก่อน
+      g.project = g.project || (g.repairs[g.repairs.length-1]||{}).project || "";
+      g.oldest = g.repairs.length ? daysOf(g.repairs[0].createdAt) : 0;
+      g.openProblems = g.repairs.reduce((s,r)=>s+window.getProblems(r).filter(p=>p.status!=="done" && p.status!=="cancel").length,0);
+      g.cost = g.repairs.reduce((s,r)=>s+(Number(r.cost)||0),0);
+      return g;
+    });
+  },[user,tick]);
+
+  const kw = q.trim().toLowerCase();
+  const shown = groups
+    .map(g=>{
+      // กรองใบงานในการ์ด ตามโครงการ / สถานะ
+      const repairs = g.repairs.filter(r=>(!proj || r.project===proj) && (!st || r.status===st));
+      return repairs.length===g.repairs.length ? g : {...g, repairs};
+    })
+    .filter(g=>g.repairs.length)
+    .filter(g=>!kw || [g.code,g.name,g.sub,g.serial,g.project,g.driver].some(v=>String(v||"").toLowerCase().includes(kw))
+      || g.repairs.some(r=>[r.running,r.reporterName,(window.getUser(r.assignedId)||{}).name,...window.getProblems(r).map(p=>p.text)].some(v=>String(v||"").toLowerCase().includes(kw))))
+    .sort((a,b)=>{
+      if(a.none!==b.none) return a.none ? 1 : -1;            // ไม่ระบุเครื่องจักรไว้ท้ายสุด
+      if(sort==="oldest") return b.oldest-a.oldest || b.repairs.length-a.repairs.length;
+      if(sort==="code") return String(a.code).localeCompare(String(b.code),"th");
+      return b.repairs.length-a.repairs.length || b.oldest-a.oldest;
+    });
+
+  const totalTickets = shown.reduce((s,g)=>s+g.repairs.length,0);
+  const vehicles = shown.filter(g=>!g.none).length;
+  const over30 = shown.filter(g=>!g.none && g.oldest>30).length;
+  const openProblems = shown.reduce((s,g)=>s+g.openProblems,0);
+  const allClosed = shown.length>0 && shown.every(g=>closed[g.key]);
+  const toggleAll = ()=>setClosed(allClosed ? {} : Object.fromEntries(shown.map(g=>[g.key,true])));
+
+  const exportExcel = async ()=>{
+    if(!totalTickets){ Swal.fire({icon:"info",title:"ไม่มีข้อมูลให้ส่งออก"}); return; }
+    try{
+      Swal.fire({title:"กำลังสร้างไฟล์ Excel...",allowOutsideClick:false,didOpen:()=>Swal.showLoading()});
+      const XLSX = await ensureXLSX();
+      const data = [];
+      shown.forEach(g=>g.repairs.forEach((r,i)=>data.push({
+        "รหัสเครื่อง/ทรัพย์สิน": g.none ? "ไม่ระบุ" : g.code,
+        "ชื่อ": g.name, "ยี่ห้อ/รุ่น": g.sub, "โครงการ": r.project||g.project,
+        "ใบค้างของคันนี้": i===0 ? g.repairs.length : "",
+        "เลขที่ใบแจ้งซ่อม": r.running||r.id,
+        "วันที่แจ้ง": window.__DATA.fmtDate(r.createdAt),
+        "ค้าง (วัน)": daysOf(r.createdAt),
+        "สถานะ": window.getStatus(r.status).label,
+        "อาการ": window.getProblems(r).map((p,pi)=>`${pi+1}. ${p.text} [${window.getStatus(p.status).label}]`).join("\n"),
+        "ผู้แจ้ง": r.reporterName||"",
+        "ผู้รับผิดชอบ": (window.getUser(r.assignedId)||{}).name||"",
+        "ค่าใช้จ่าย": Number(r.cost)||0,
+      })));
+      const ws = XLSX.utils.json_to_sheet(data);
+      ws["!cols"] = [14,24,18,24,10,22,12,9,14,50,16,16,12].map(w=>({wch:w}));
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "ซ่อมค้างแต่ละคัน");
+      const d = new Date();
+      XLSX.writeFile(wb, `สรุปซ่อมค้างแต่ละคัน_${d.getFullYear()}${String(d.getMonth()+1).padStart(2,"0")}${String(d.getDate()).padStart(2,"0")}.xlsx`);
+      Swal.fire({icon:"success",title:`ส่งออกแล้ว ${data.length} ใบ`,timer:1500,showConfirmButton:false,toast:true,position:"top-end"});
+    }catch(err){ Swal.fire({icon:"error",title:"ส่งออกไม่สำเร็จ",text:err.message}); }
+  };
+
+  // พิมพ์ A4 แนวนอน 2 คอลัมน์ · ทุกคันมีแถวว่าง 6 แถวไว้เขียน · การ์ดไม่ถูกตัดข้ามหน้า
+  const printSheet = ()=>{
+    if(!shown.length){ Swal.fire({icon:"info",title:"ไม่มีข้อมูลให้พิมพ์"}); return; }
+    const w = window.open("", "_blank");
+    if(!w){ Swal.fire({icon:"warning",title:"เปิดหน้าต่างพิมพ์ไม่ได้",text:"กรุณาอนุญาต popup ของเบราว์เซอร์"}); return; }
+    const esc = (v)=>String(v==null?"":v).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    const dt = (v)=> window.fmtDateTH ? window.fmtDateTH(v) : window.__DATA.fmtDate(v);
+    const filt = [proj?`โครงการ: ${window.projectShort(proj)}`:"ทุกโครงการ", st?`สถานะ: ${window.getStatus(st).label}`:"", kw?`ค้นหา: ${q.trim()}`:""].filter(Boolean).join(" · ");
+    const cards = shown.map(g=>{
+      const rows = g.repairs.map((r,i)=>{
+        const probs = window.getProblems(r).map((p,pi)=>{
+          const fin = p.status==="done"||p.status==="cancel";
+          return `<div class="${fin?"fin":""}">${pi+1}. ${esc(p.text)}</div>`;
+        }).join("");
+        const tech = (window.getUser(r.assignedId)||{}).name || "";
+        return `<tr><td class="c">${i+1}</td><td><b class="mono">${esc(r.running||r.id)}</b><div class="sm">${esc(dt(r.createdAt))}</div></td><td>${probs}</td>`
+          + `<td>${esc(window.getStatus(r.status).label)}${tech?`<div class="sm">${esc(tech)}</div>`:""}</td><td class="r">${daysOf(r.createdAt)} วัน</td></tr>`;
+      }).join("");
+      const blanks = Array.from({length:BLANK_ROWS}).map(()=>`<tr class="blank"><td></td><td></td><td></td><td></td><td></td></tr>`).join("");
+      const head = g.none ? "ไม่ระบุเครื่องจักร" : `<span class="mono">${esc(g.code)}</span> ${esc(g.name)}`;
+      const sub = [g.sub, g.serial?`S/N ${g.serial}`:"", g.project?window.projectShort(g.project):"", g.driver].filter(Boolean).map(esc).join(" · ");
+      return `<div class="card"><div class="hd"><div><div class="ttl">${head}</div>${sub?`<div class="sm">${sub}</div>`:""}</div>`
+        + `<div class="tags">ค้าง ${g.repairs.length} ใบ · อาการค้าง ${g.openProblems} · นานสุด ${g.oldest} วัน</div></div>`
+        + `<table><colgroup><col style="width:6%"><col style="width:24%"><col style="width:44%"><col style="width:17%"><col style="width:9%"></colgroup>`
+        + `<thead><tr><th>#</th><th>เลขที่ / วันที่แจ้ง</th><th>อาการ/ปัญหา</th><th>สถานะ / ผู้รับผิดชอบ</th><th class="r">ค้าง</th></tr></thead>`
+        + `<tbody>${rows}${blanks}</tbody></table></div>`;
+    }).join("");
+    const html = `<!doctype html><html lang="th"><head><meta charset="utf-8"><title>สรุปรายการซ่อมค้างแต่ละคัน</title>
+<link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+@page{size:A4 landscape;margin:8mm}
+*{box-sizing:border-box}
+body{font-family:'Sarabun','Kanit',sans-serif;font-size:11.5px;color:#000;margin:0}
+.top{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:1.5px solid #000;padding-bottom:4px;margin-bottom:6px}
+.top h1{font-size:17px;margin:0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:5mm 6mm;align-items:start}
+.card{break-inside:avoid;page-break-inside:avoid;border:1px solid #000}
+.hd{display:flex;justify-content:space-between;gap:8px;padding:4px 6px;background:#eee;border-bottom:1px solid #000;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.ttl{font-weight:700;font-size:13px}.tags{font-size:11px;white-space:nowrap;align-self:center}
+.sm{font-size:10px;color:#333}.mono{font-family:Consolas,monospace}
+table{width:100%;border-collapse:collapse;table-layout:fixed}
+th,td{border:1px solid #888;padding:2px 4px;vertical-align:top;text-align:left;word-wrap:break-word}
+th{font-weight:600;background:#f6f6f6;font-size:10.5px}
+td.c,th.c{text-align:center}td.r,th.r{text-align:right;white-space:nowrap}
+tr.blank td{height:7.5mm}
+.fin{text-decoration:line-through;color:#777}
+</style></head><body>
+<div class="top"><h1>สรุปรายการซ่อมค้างแต่ละคัน</h1><div class="sm">${esc(filt)} · ${shown.filter(g=>!g.none).length} คัน · ${totalTickets} ใบ · พิมพ์ ${esc(window.__DATA.fmtDateTime(new Date()))}</div></div>
+<div class="grid">${cards}</div></body></html>`;
+    w.document.open(); w.document.write(html); w.document.close(); w.focus();
+    w.onload = ()=>{ try{ w.print(); }catch(e){} };
+    setTimeout(()=>{ try{ w.print(); }catch(e){} }, 800);
+  };
+
+  const th = {padding:"8px 12px",textAlign:"left",color:"var(--muted)",fontWeight:500,fontSize:12,borderBottom:"1px solid var(--line-soft)",whiteSpace:"nowrap"};
+  const td = {padding:"9px 12px",verticalAlign:"top",fontSize:13};
+  return (
+    <>
+    <div className="stats" style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(170px,1fr))",gap:12,marginBottom:16}}>
+      {[
+        {l:"คันที่มีงานค้าง",v:vehicles,i:"fa-truck-front",c:"#1E40AF"},
+        {l:"ใบแจ้งซ่อมค้างทั้งหมด",v:totalTickets,i:"fa-clipboard-list",c:"#7C3AED"},
+        {l:"อาการที่ยังไม่เสร็จ",v:openProblems,i:"fa-screwdriver-wrench",c:"#D97706"},
+        {l:"คันที่ค้างเกิน 30 วัน",v:over30,i:"fa-triangle-exclamation",c:over30?"#DC2626":"#64748B"},
+      ].map(x=>(
+        <div key={x.l} className="card" style={{padding:"14px 16px",display:"flex",alignItems:"center",gap:12}}>
+          <span style={{width:40,height:40,borderRadius:10,display:"grid",placeItems:"center",background:x.c+"1A",color:x.c,fontSize:17}}><i className={`fa-solid ${x.i}`}></i></span>
+          <div><div style={{fontSize:12.5,color:"var(--muted)"}}>{x.l}</div><div style={{fontSize:22,fontWeight:700}}>{x.v.toLocaleString("th-TH")}</div></div>
+        </div>
+      ))}
+    </div>
+
+    <div className="card">
+      <div className="filters" style={{flexWrap:"wrap"}}>
+        <div className="search-input"><i className="fa-solid fa-magnifying-glass"></i><input placeholder="ค้นหา รหัส / ชื่อเครื่อง / เลขที่ใบงาน / อาการ / ผู้แจ้ง..." value={q} onChange={e=>setQ(e.target.value)}/></div>
+        <select value={proj} onChange={e=>setProj(e.target.value)} style={{padding:"9px 12px",border:"1px solid var(--line)",borderRadius:10,background:"#fff",fontFamily:"inherit"}}>
+          <option value="">ทุกโครงการ</option>
+          {projects.map(p=><option key={p} value={p}>{window.projectShort(p)}</option>)}
+        </select>
+        <select value={st} onChange={e=>setSt(e.target.value)} style={{padding:"9px 12px",border:"1px solid var(--line)",borderRadius:10,background:"#fff",fontFamily:"inherit"}}>
+          <option value="">ทุกสถานะที่ค้าง</option>
+          {openStatuses.map(s=><option key={s.key} value={s.key}>{s.label}</option>)}
+        </select>
+        <select value={sort} onChange={e=>setSort(e.target.value)} style={{padding:"9px 12px",border:"1px solid var(--line)",borderRadius:10,background:"#fff",fontFamily:"inherit"}}>
+          <option value="count">เรียง: ใบค้างมากสุด</option>
+          <option value="oldest">เรียง: ค้างนานสุด</option>
+          <option value="code">เรียง: รหัสเครื่อง</option>
+        </select>
+        <div className="spacer"></div>
+        <button className="btn btn-ghost" onClick={toggleAll} disabled={!shown.length}><i className={`fa-solid ${allClosed?"fa-angles-down":"fa-angles-up"}`}></i> {allClosed?"กางทั้งหมด":"ย่อทั้งหมด"}</button>
+        <button className="btn btn-ghost" onClick={printSheet} title="พิมพ์ A4 แนวนอน 2 คอลัมน์ พร้อมแถวว่างไว้เขียน"><i className="fa-solid fa-print"></i> พิมพ์</button>
+        <button className="btn btn-ghost" onClick={exportExcel}><i className="fa-solid fa-file-excel" style={{color:"#16A34A"}}></i> Excel</button>
+      </div>
+
+      {shown.length===0 ? (
+        <div className="empty"><i className="fa-solid fa-circle-check" style={{color:"#10B981"}}></i>
+          <div className="t">{groups.length ? "ไม่พบรายการที่ตรงกับตัวกรอง" : "ไม่มีงานซ่อมค้าง"}</div>
+          <div>{groups.length ? "ลองเปลี่ยนคำค้นหรือตัวกรอง" : "ใบแจ้งซ่อมทุกใบปิดงานแล้ว"}</div>
+        </div>
+      ) : (
+        <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,560px),1fr))",gap:12,padding:16,alignItems:"start"}}>
+          {shown.map(g=>{
+            const isOpen = !closed[g.key];
+            return (
+              <div key={g.key} style={{border:"1px solid var(--line)",borderRadius:12,overflow:"hidden",background:"#fff"}}>
+                <div onClick={()=>setClosed(c=>({...c,[g.key]:!c[g.key]}))}
+                  style={{display:"flex",alignItems:"center",gap:12,flexWrap:"wrap",padding:"12px 16px",cursor:"pointer",background:isOpen?"#FAFBFC":"#fff",borderBottom:isOpen?"1px solid var(--line)":"none"}}>
+                  <i className={`fa-solid fa-chevron-${isOpen?"down":"right"}`} style={{color:"var(--muted)",fontSize:12,width:12}}></i>
+                  <span style={{width:36,height:36,borderRadius:9,display:"grid",placeItems:"center",flexShrink:0,
+                    background:g.none?"#F1F5F9":g.isAsset?"#F5F3FF":"var(--accent-soft)",color:g.none?"#64748B":g.isAsset?"#6D28D9":"var(--primary)"}}>
+                    <i className={`fa-solid ${g.none?"fa-circle-question":g.isAsset?"fa-boxes-stacked":"fa-truck-front"}`}></i>
+                  </span>
+                  <div style={{flex:"1 1 200px",minWidth:0}}>
+                    <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+                      {g.none ? <span style={{fontWeight:600}}>ไม่ระบุเครื่องจักร</span>
+                        : <span className="mono" style={{fontWeight:600,fontSize:13.5,color:g.isAsset?"#6D28D9":"var(--primary)"}}>{g.code||"—"}</span>}
+                      {g.name && <span style={{fontWeight:600}}>{g.name}</span>}
+                      {g.isAsset && <span style={{fontSize:11,padding:"1px 7px",borderRadius:999,background:"#EDE9FE",color:"#6D28D9"}}>ทะเบียนทรัพย์สิน</span>}
+                    </div>
+                    <div style={{fontSize:12,color:"var(--muted)",marginTop:2,display:"flex",gap:10,flexWrap:"wrap"}}>
+                      {g.sub && <span>{g.sub}</span>}
+                      {g.serial && <span>S/N {g.serial}</span>}
+                      {g.project && <span><i className="fa-solid fa-diagram-project" style={{marginRight:4}}></i>{window.projectShort(g.project)}</span>}
+                      {g.driver && <span><i className="fa-solid fa-user" style={{marginRight:4}}></i>{g.driver}</span>}
+                    </div>
+                  </div>
+                  <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
+                    <span style={{fontSize:12.5,fontWeight:600,padding:"4px 11px",borderRadius:999,background:"#FEE2E2",color:"#B91C1C"}}>ค้าง {g.repairs.length} ใบ</span>
+                    <span style={{fontSize:12,padding:"4px 10px",borderRadius:999,background:"#F1F5F9",color:"#334155"}}>อาการค้าง {g.openProblems}</span>
+                    <span style={{fontSize:12,fontWeight:500,padding:"4px 10px",borderRadius:999,background:ageColor(g.oldest)+"1A",color:ageColor(g.oldest)}}><i className="fa-regular fa-clock" style={{marginRight:4}}></i>ค้างนานสุด {g.oldest} วัน</span>
+                  </div>
+                </div>
+                {isOpen && <div className="table-scroll" style={{overflowX:"auto",WebkitOverflowScrolling:"touch"}}>
+                  <table style={{width:"100%",minWidth:500,borderCollapse:"collapse",tableLayout:"fixed"}}>
+                    <colgroup><col style={{width:34}}/><col style={{width:"25%"}}/><col/><col style={{width:"22%"}}/><col style={{width:58}}/></colgroup>
+                    <thead><tr style={{background:"#fff"}}>
+                      <th style={{...th,textAlign:"center"}}>#</th>
+                      <th style={th}>เลขที่ / วันที่แจ้ง</th>
+                      <th style={th}>อาการ/ปัญหา</th>
+                      <th style={th}>สถานะ / ผู้รับผิดชอบ</th>
+                      <th style={{...th,textAlign:"right"}}>ค้าง</th>
+                    </tr></thead>
+                    <tbody>
+                      {g.repairs.map((r,i)=>{
+                        const probs = window.getProblems(r);
+                        const d = daysOf(r.createdAt);
+                        const tech = window.getUser(r.assignedId);
+                        return (
+                          <tr key={r.id} onClick={()=>setDetail(r)} style={{cursor:"pointer",borderTop:"1px solid var(--line-soft)"}} title="ดูรายละเอียดใบแจ้งซ่อม">
+                            <td style={{...td,textAlign:"center",color:"var(--muted)"}}>{i+1}</td>
+                            <td style={td}>
+                              <span className="ticket-id" style={{fontSize:11.5,whiteSpace:"nowrap"}}>{r.running||r.id}</span>
+                              <div style={{fontSize:11.5,color:"var(--muted)",marginTop:3}}>{window.fmtDateTH ? window.fmtDateTH(r.createdAt) : window.__DATA.fmtDate(r.createdAt)}{(!g.project || r.project!==g.project) && r.project ? ` · ${window.projectShort(r.project)}` : ""}</div>
+                            </td>
+                            <td style={td}>
+                              <div style={{display:"grid",gap:3}}>
+                                {probs.map((p,pi)=>{
+                                  const fin = p.status==="done" || p.status==="cancel";
+                                  return (
+                                    <div key={pi} style={{display:"flex",gap:6,alignItems:"baseline",opacity:fin?.55:1}}>
+                                      <span style={{color:"var(--muted)",fontSize:12,minWidth:14}}>{pi+1}.</span>
+                                      <span style={{flex:1,minWidth:0,overflowWrap:"anywhere",textDecoration:fin?"line-through":"none"}}>{p.text}</span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </td>
+                            <td style={td}><Badge status={r.status}/><div style={{fontSize:11.5,color:tech?"var(--text)":"var(--muted)",marginTop:4}}>{tech ? tech.name : "ยังไม่มอบหมาย"}</div></td>
+                            <td style={{...td,textAlign:"right",whiteSpace:"nowrap",fontWeight:600,color:ageColor(d)}}>{d} วัน</td>
+                          </tr>
+                        );
+                      })}
+                      {/* แถวว่างไว้พิมพ์ออกมาเขียนด้วยมือ */}
+                      {Array.from({length:BLANK_ROWS}).map((_,bi)=>(
+                        <tr key={"blank"+bi} style={{borderTop:"1px dashed var(--line)"}}>
+                          <td style={{height:34}}></td><td></td><td></td><td></td><td></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+    {detail && <window.RepairDetail r={detail} user={user} onClose={()=>{ setDetail(null); setTick(t=>t+1); }} onQuick={null} onEdit={null} onEditParts={null}
+      onProblems={()=>setTick(t=>t+1)} onUpdated={()=>setTick(t=>t+1)} onDeleted={()=>setTick(t=>t+1)}/>}
+    </>
+  );
+}
+window.RepairBacklog = RepairBacklog;
+
+
 // ===== แผนบำรุงรักษา (PM) — สรุปแผน PM ของเครื่องจักรทุกเครื่องในที่เดียว =====
 // ใช้ window.machinePmStatus ตัวเดียวกับหน้าทะเบียนเครื่องจักร ผลจึงตรงกันเสมอ
 window.pmRecordDialog = async function(m, user){
@@ -13521,6 +13825,7 @@ function App(){
     "dashboard":{t:"แดชบอร์ด",c:"ภาพรวมและสถิติงานซ่อม"},
     "repairs":{t:"รายการแจ้งซ่อม",c:"จัดการและติดตามงานซ่อมทั้งหมด"},
     "pm-plan":{t:"แผนบำรุงรักษา (PM)",c:"สรุปแผน PM ของเครื่องจักรทุกเครื่อง · เกินกำหนด / ใกล้ถึง / แผนรายเดือน"},
+    "repair-backlog":{t:"สรุปรายการซ่อมค้างแต่ละคัน",c:"ใบแจ้งซ่อมที่ยังไม่ปิดงาน รวมไว้ตามเครื่องจักร/ทรัพย์สิน · กดใบงานเพื่อดูรายละเอียด"},
     "spare-parts":{t:"อะไหล่ที่ใช้ซ่อม",c:"สรุปอะไหล่ที่ใช้จากทุกใบแจ้งซ่อม · ค่าใช้จ่ายและแหล่งซื้อ"},
     "users":{t:"จัดการผู้ใช้งาน",c:"Users · เพิ่ม / แก้ไข / ลบ"},
     "categories":{t:"จัดการหมวดหมู่งาน",c:"Categories · เพิ่ม / แก้ไข / ลบ"},
@@ -13548,6 +13853,7 @@ function App(){
   const renderPage = () => {
     if(safePage==="dashboard") return <Dashboard user={activeUser} goTo={setPage}/>;
     if(safePage==="repairs") return <Repairs user={activeUser}/>;
+    if(safePage==="repair-backlog") return <RepairBacklog user={activeUser}/>;
     if(safePage==="spare-parts") return <SpareParts user={activeUser}/>;
     if(safePage==="pm-plan") return <PmPlan user={activeUser}/>;
     if(safePage==="users") return <Users user={activeUser}/>;

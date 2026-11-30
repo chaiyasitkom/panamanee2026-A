@@ -2682,6 +2682,14 @@ window.APP_FEATURES = [{
   icon: "fa-clipboard-list",
   roles: ["Admin", "Director", "Officer", "Engineer", "Technician", "Safety Officer"]
 }, {
+  key: "repair-backlog",
+  sys: "repairs",
+  group: "งานซ่อม",
+  label: "สรุปรายการซ่อมค้างแต่ละคัน",
+  icon: "fa-truck-front",
+  roles: ["Admin", "Director", "Officer", "Engineer", "Technician", "Safety Officer", "Reporter"],
+  addedLater: true
+}, {
   key: "spare-parts",
   sys: "repairs",
   group: "งานซ่อม",
@@ -2820,7 +2828,7 @@ window.APP_FEATURES = [{
   roles: ["Admin"]
 }];
 window.SYSTEM_PAGES = {
-  repairs: ["dashboard", "repairs", "spare-parts", "pm-plan", "machines", "r-dashboard", "r-new", "r-mine"],
+  repairs: ["dashboard", "repairs", "repair-backlog", "spare-parts", "pm-plan", "machines", "r-dashboard", "r-new", "r-mine"],
   assets: ["machines", "pm-plan", "asset-registry", "asset-do", "doc-pj2", "transfer-history"],
   consume: ["withdrawals", "withdrawal-pending", "site-stock"],
   manage: ["projects", "users", "categories", "login-logs", "permissions"],
@@ -3386,7 +3394,7 @@ window.extractKeywords = function (text) {
   return found.concat(out);
 };
 
-/* ---- block 3 (ต้นฉบับบรรทัด 2742) ---- */
+/* ---- block 3 (ต้นฉบับบรรทัด 2743) ---- */
 const DELREQ_SEEN_KEY = "rms_delreq_seen";
 window.__DELREQ = {
   list: [],
@@ -3541,7 +3549,7 @@ window.__DELREQ = {
   }
 };
 
-/* ---- block 4 (ต้นฉบับบรรทัด 2872) ---- */
+/* ---- block 4 (ต้นฉบับบรรทัด 2873) ---- */
 const JOBALERT_ROLES = ["Admin", "Technician"];
 const JOBALERT_HOURS = [8, 11, 13, 17];
 const JOBALERT_SEEN = "rms_jobalert_seen";
@@ -3723,10 +3731,10 @@ window.__JOBALERT = {
   }
 };
 
-/* ---- block 5 (ต้นฉบับบรรทัด 3017) ---- */
+/* ---- block 5 (ต้นฉบับบรรทัด 3018) ---- */
 
 
-/* ---- block 6 (ต้นฉบับบรรทัด 3020) ---- */
+/* ---- block 6 (ต้นฉบับบรรทัด 3021) ---- */
 const FCM_VAPID_KEY = "";
 const FCM_ON_KEY = "rms_fcm_on";
 window.__FCM = {
@@ -3904,7 +3912,7 @@ window.__FCM = {
   }
 };
 
-/* ---- block 7 (ต้นฉบับบรรทัด 3147) ---- */
+/* ---- block 7 (ต้นฉบับบรรทัด 3148) ---- */
 window.NOTIFY_ROLES = ["Admin", "Technician"];
 window.askNotifyPermission = function (user) {
   try {
@@ -4765,7 +4773,7 @@ window.deleteWithApproval = async function (opts) {
   return false;
 };
 
-/* ---- block 8 (ต้นฉบับบรรทัด 3660) ---- */
+/* ---- block 8 (ต้นฉบับบรรทัด 3661) ---- */
 const DELREQ_STATUS = {
   pending: {
     label: "รออนุมัติ",
@@ -5334,7 +5342,7 @@ function DeleteApprovals({
 }
 window.DeleteApprovals = DeleteApprovals;
 
-/* ---- block 9 (ต้นฉบับบรรทัด 3926) ---- */
+/* ---- block 9 (ต้นฉบับบรรทัด 3927) ---- */
 const {
   useState,
   useEffect,
@@ -5583,7 +5591,7 @@ Object.assign(window, {
   simulate
 });
 
-/* ---- block 10 (ต้นฉบับบรรทัด 4029) ---- */
+/* ---- block 10 (ต้นฉบับบรรทัด 4030) ---- */
 function InstallAppButton() {
   const [, force] = React.useReducer(x => x + 1, 0);
   const [busy, setBusy] = React.useState(false);
@@ -5811,7 +5819,7 @@ function Login({
 }
 window.Login = Login;
 
-/* ---- block 11 (ต้นฉบับบรรทัด 4212) ---- */
+/* ---- block 11 (ต้นฉบับบรรทัด 4213) ---- */
 function sigCanvasToDataUrl(src, dropWhite) {
   const w = src.width,
     h = src.height;
@@ -6722,6 +6730,10 @@ function Sidebar({
     label: "รายการแจ้งซ่อม",
     badge: window.__DATA.repairs.filter(r => ["new", "assess"].includes(r.status)).length
   }, {
+    key: "repair-backlog",
+    icon: "fa-truck-front",
+    label: "สรุปรายการซ่อมค้างแต่ละคัน"
+  }, {
     key: "spare-parts",
     icon: "fa-box-open",
     label: "อะไหล่ที่ใช้ซ่อม"
@@ -6764,6 +6776,10 @@ function Sidebar({
     icon: "fa-clipboard-list",
     label: "งานที่รับผิดชอบ"
   }, {
+    key: "repair-backlog",
+    icon: "fa-truck-front",
+    label: "สรุปรายการซ่อมค้างแต่ละคัน"
+  }, {
     key: "spare-parts",
     icon: "fa-box-open",
     label: "อะไหล่ที่ใช้ซ่อม"
@@ -6793,6 +6809,10 @@ function Sidebar({
     icon: "fa-clipboard-check",
     label: "ติดตามสถานะ"
   }, {
+    key: "repair-backlog",
+    icon: "fa-truck-front",
+    label: "สรุปรายการซ่อมค้างแต่ละคัน"
+  }, {
     key: "machines",
     icon: "fa-industry",
     label: "ทะเบียนเครื่องจักร"
@@ -6809,6 +6829,10 @@ function Sidebar({
     key: "repairs",
     icon: "fa-clipboard-list",
     label: "รายการแจ้งซ่อม"
+  }, {
+    key: "repair-backlog",
+    icon: "fa-truck-front",
+    label: "สรุปรายการซ่อมค้างแต่ละคัน"
   }, {
     key: "r-new",
     icon: "fa-circle-plus",
@@ -6999,7 +7023,7 @@ function Sidebar({
 }
 window.Sidebar = Sidebar;
 
-/* ---- block 12 (ต้นฉบับบรรทัด 4649) ---- */
+/* ---- block 12 (ต้นฉบับบรรทัด 4654) ---- */
 function Projects({
   user
 }) {
@@ -7675,7 +7699,7 @@ function ProjectForm({
 }
 window.Projects = Projects;
 
-/* ---- block 13 (ต้นฉบับบรรทัด 4922) ---- */
+/* ---- block 13 (ต้นฉบับบรรทัด 4927) ---- */
 window.parseLatLng = function (text) {
   const s = String(text || "").trim();
   if (!s) return null;
@@ -8072,7 +8096,7 @@ function JobCard({
 }
 window.JobCard = JobCard;
 
-/* ---- block 14 (ต้นฉบับบรรทัด 5168) ---- */
+/* ---- block 14 (ต้นฉบับบรรทัด 5173) ---- */
 function Dashboard({
   user,
   goTo
@@ -9710,7 +9734,7 @@ function Dashboard({
 }
 window.Dashboard = Dashboard;
 
-/* ---- block 15 (ต้นฉบับบรรทัด 5828) ---- */
+/* ---- block 15 (ต้นฉบับบรรทัด 5833) ---- */
 function Repairs({
   user
 }) {
@@ -13001,7 +13025,7 @@ window.RepairDetail = RepairDetail;
 window.EditRepairModal = EditRepairModal;
 window.AssessModal = AssessModal;
 
-/* ---- block 16 (ต้นฉบับบรรทัด 7049) ---- */
+/* ---- block 16 (ต้นฉบับบรรทัด 7054) ---- */
 function Users({
   user
 }) {
@@ -13573,7 +13597,7 @@ function UserForm({
 }
 window.Users = Users;
 
-/* ---- block 17 (ต้นฉบับบรรทัด 7233) ---- */
+/* ---- block 17 (ต้นฉบับบรรทัด 7238) ---- */
 function Categories({
   user
 }) {
@@ -13836,7 +13860,7 @@ function CatForm({
 }
 window.Categories = Categories;
 
-/* ---- block 18 (ต้นฉบับบรรทัด 7321) ---- */
+/* ---- block 18 (ต้นฉบับบรรทัด 7326) ---- */
 function gdriveThumb(url, sz = 600) {
   if (!url) return null;
   let m = url.match(/\/d\/([a-zA-Z0-9_-]+)/);
@@ -17066,7 +17090,7 @@ function MachineDetail({
 }
 window.Machines = Machines;
 
-/* ---- block 19 (ต้นฉบับบรรทัด 8330) ---- */
+/* ---- block 19 (ต้นฉบับบรรทัด 8335) ---- */
 function WithdrawalLogo() {
   return React.createElement("svg", {
     className: "paper-logo",
@@ -21232,7 +21256,7 @@ function MachineTransferHistory({
   }, "\u0E44\u0E21\u0E48\u0E1E\u0E1A\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22"), React.createElement("div", null, "\u0E22\u0E31\u0E07\u0E44\u0E21\u0E48\u0E21\u0E35\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23\u0E23\u0E30\u0E2B\u0E27\u0E48\u0E32\u0E07\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23"))))))));
 }
 
-/* ---- block 20 (ต้นฉบับบรรทัด 9692) ---- */
+/* ---- block 20 (ต้นฉบับบรรทัด 9697) ---- */
 function ReporterDashboard({
   user,
   goTo
@@ -22574,7 +22598,7 @@ Object.assign(window, {
   MyRepairs
 });
 
-/* ---- block 21 (ต้นฉบับบรรทัด 10083) ---- */
+/* ---- block 21 (ต้นฉบับบรรทัด 10088) ---- */
 const ASSET_NO_NAME = "— ไม่ระบุชื่อ —";
 const fmtQtyUnits = byUnit => Object.entries(byUnit).map(([u, n]) => `${n.toLocaleString("th-TH")}${u ? " " + u : ""}`).join(" + ") || "0";
 function summarizeAssetsByName(list) {
@@ -25725,7 +25749,7 @@ function DeliveryOrderEdit({
 window.AssetRegistry = AssetRegistry;
 window.DeliveryOrders = DeliveryOrders;
 
-/* ---- block 22 (ต้นฉบับบรรทัด 11557) ---- */
+/* ---- block 22 (ต้นฉบับบรรทัด 11562) ---- */
 const PIN_LEN = 6;
 const PIN_MAX_FAIL = 5;
 const PIN_GRACE_MS = 60 * 1000;
@@ -26199,7 +26223,7 @@ function PinSetupModal({
 window.PinLockScreen = PinLockScreen;
 window.PinSetupModal = PinSetupModal;
 
-/* ---- block 23 (ต้นฉบับบรรทัด 11893) ---- */
+/* ---- block 23 (ต้นฉบับบรรทัด 11898) ---- */
 function Permissions({
   user
 }) {
@@ -26819,7 +26843,7 @@ function Permissions({
 }
 window.Permissions = Permissions;
 
-/* ---- block 24 (ต้นฉบับบรรทัด 12246) ---- */
+/* ---- block 24 (ต้นฉบับบรรทัด 12251) ---- */
 function WorkspacePicker({
   user,
   onContinue,
@@ -27964,6 +27988,675 @@ function SpareParts({
   }));
 }
 window.SpareParts = SpareParts;
+function RepairBacklog({
+  user
+}) {
+  const [q, setQ] = React.useState("");
+  const [proj, setProj] = React.useState("");
+  const [st, setSt] = React.useState("");
+  const [sort, setSort] = React.useState("count");
+  const [closed, setClosed] = React.useState({});
+  const [detail, setDetail] = React.useState(null);
+  const [tick, setTick] = React.useState(0);
+  const projects = window.userProjects(user);
+  const openStatuses = (window.__DATA.statuses || []).filter(s => s.key !== "done" && s.key !== "cancel");
+  const dayMs = 86400000;
+  const daysOf = d => {
+    const t = new Date(d).getTime();
+    return isNaN(t) ? 0 : Math.max(0, Math.floor((Date.now() - t) / dayMs));
+  };
+  const ageColor = n => n > 30 ? "#DC2626" : n > 7 ? "#D97706" : "#047857";
+  const BLANK_ROWS = 6;
+  const groups = React.useMemo(() => {
+    const machines = window.__DATA.machines || [];
+    const pending = window.filterByUserProjects(user, window.__DATA.repairs || [], "project").filter(r => r && r.status !== "done" && r.status !== "cancel");
+    const map = new Map();
+    pending.forEach(r => {
+      const key = r.assetKey ? "A:" + r.assetKey : r.machineCode ? "M:" + r.machineCode : "N:";
+      if (!map.has(key)) {
+        const m = !r.assetKey && r.machineCode ? machines.find(x => x.code === r.machineCode) : null;
+        const ai = r.assetInfo || {};
+        map.set(key, {
+          key,
+          none: key === "N:",
+          isAsset: !!r.assetKey,
+          code: r.assetKey ? r.assetCode || r.machineCode || "" : r.machineCode || "",
+          name: m ? m.name || "" : r.assetName || ai.name || "",
+          sub: m ? [m.brand, m.model].filter(Boolean).join(" ") : [ai.brand, ai.model].filter(Boolean).join(" "),
+          serial: m ? m.serial || "" : ai.serial || "",
+          project: m ? m.project || "" : "",
+          driver: m ? m.driverName || "" : "",
+          repairs: []
+        });
+      }
+      map.get(key).repairs.push(r);
+    });
+    return [...map.values()].map(g => {
+      g.repairs.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+      g.project = g.project || (g.repairs[g.repairs.length - 1] || {}).project || "";
+      g.oldest = g.repairs.length ? daysOf(g.repairs[0].createdAt) : 0;
+      g.openProblems = g.repairs.reduce((s, r) => s + window.getProblems(r).filter(p => p.status !== "done" && p.status !== "cancel").length, 0);
+      g.cost = g.repairs.reduce((s, r) => s + (Number(r.cost) || 0), 0);
+      return g;
+    });
+  }, [user, tick]);
+  const kw = q.trim().toLowerCase();
+  const shown = groups.map(g => {
+    const repairs = g.repairs.filter(r => (!proj || r.project === proj) && (!st || r.status === st));
+    return repairs.length === g.repairs.length ? g : {
+      ...g,
+      repairs
+    };
+  }).filter(g => g.repairs.length).filter(g => !kw || [g.code, g.name, g.sub, g.serial, g.project, g.driver].some(v => String(v || "").toLowerCase().includes(kw)) || g.repairs.some(r => [r.running, r.reporterName, (window.getUser(r.assignedId) || {}).name, ...window.getProblems(r).map(p => p.text)].some(v => String(v || "").toLowerCase().includes(kw)))).sort((a, b) => {
+    if (a.none !== b.none) return a.none ? 1 : -1;
+    if (sort === "oldest") return b.oldest - a.oldest || b.repairs.length - a.repairs.length;
+    if (sort === "code") return String(a.code).localeCompare(String(b.code), "th");
+    return b.repairs.length - a.repairs.length || b.oldest - a.oldest;
+  });
+  const totalTickets = shown.reduce((s, g) => s + g.repairs.length, 0);
+  const vehicles = shown.filter(g => !g.none).length;
+  const over30 = shown.filter(g => !g.none && g.oldest > 30).length;
+  const openProblems = shown.reduce((s, g) => s + g.openProblems, 0);
+  const allClosed = shown.length > 0 && shown.every(g => closed[g.key]);
+  const toggleAll = () => setClosed(allClosed ? {} : Object.fromEntries(shown.map(g => [g.key, true])));
+  const exportExcel = async () => {
+    if (!totalTickets) {
+      Swal.fire({
+        icon: "info",
+        title: "ไม่มีข้อมูลให้ส่งออก"
+      });
+      return;
+    }
+    try {
+      Swal.fire({
+        title: "กำลังสร้างไฟล์ Excel...",
+        allowOutsideClick: false,
+        didOpen: () => Swal.showLoading()
+      });
+      const XLSX = await ensureXLSX();
+      const data = [];
+      shown.forEach(g => g.repairs.forEach((r, i) => data.push({
+        "รหัสเครื่อง/ทรัพย์สิน": g.none ? "ไม่ระบุ" : g.code,
+        "ชื่อ": g.name,
+        "ยี่ห้อ/รุ่น": g.sub,
+        "โครงการ": r.project || g.project,
+        "ใบค้างของคันนี้": i === 0 ? g.repairs.length : "",
+        "เลขที่ใบแจ้งซ่อม": r.running || r.id,
+        "วันที่แจ้ง": window.__DATA.fmtDate(r.createdAt),
+        "ค้าง (วัน)": daysOf(r.createdAt),
+        "สถานะ": window.getStatus(r.status).label,
+        "อาการ": window.getProblems(r).map((p, pi) => `${pi + 1}. ${p.text} [${window.getStatus(p.status).label}]`).join("\n"),
+        "ผู้แจ้ง": r.reporterName || "",
+        "ผู้รับผิดชอบ": (window.getUser(r.assignedId) || {}).name || "",
+        "ค่าใช้จ่าย": Number(r.cost) || 0
+      })));
+      const ws = XLSX.utils.json_to_sheet(data);
+      ws["!cols"] = [14, 24, 18, 24, 10, 22, 12, 9, 14, 50, 16, 16, 12].map(w => ({
+        wch: w
+      }));
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "ซ่อมค้างแต่ละคัน");
+      const d = new Date();
+      XLSX.writeFile(wb, `สรุปซ่อมค้างแต่ละคัน_${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}.xlsx`);
+      Swal.fire({
+        icon: "success",
+        title: `ส่งออกแล้ว ${data.length} ใบ`,
+        timer: 1500,
+        showConfirmButton: false,
+        toast: true,
+        position: "top-end"
+      });
+    } catch (err) {
+      Swal.fire({
+        icon: "error",
+        title: "ส่งออกไม่สำเร็จ",
+        text: err.message
+      });
+    }
+  };
+  const printSheet = () => {
+    if (!shown.length) {
+      Swal.fire({
+        icon: "info",
+        title: "ไม่มีข้อมูลให้พิมพ์"
+      });
+      return;
+    }
+    const w = window.open("", "_blank");
+    if (!w) {
+      Swal.fire({
+        icon: "warning",
+        title: "เปิดหน้าต่างพิมพ์ไม่ได้",
+        text: "กรุณาอนุญาต popup ของเบราว์เซอร์"
+      });
+      return;
+    }
+    const esc = v => String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const dt = v => window.fmtDateTH ? window.fmtDateTH(v) : window.__DATA.fmtDate(v);
+    const filt = [proj ? `โครงการ: ${window.projectShort(proj)}` : "ทุกโครงการ", st ? `สถานะ: ${window.getStatus(st).label}` : "", kw ? `ค้นหา: ${q.trim()}` : ""].filter(Boolean).join(" · ");
+    const cards = shown.map(g => {
+      const rows = g.repairs.map((r, i) => {
+        const probs = window.getProblems(r).map((p, pi) => {
+          const fin = p.status === "done" || p.status === "cancel";
+          return `<div class="${fin ? "fin" : ""}">${pi + 1}. ${esc(p.text)}</div>`;
+        }).join("");
+        const tech = (window.getUser(r.assignedId) || {}).name || "";
+        return `<tr><td class="c">${i + 1}</td><td><b class="mono">${esc(r.running || r.id)}</b><div class="sm">${esc(dt(r.createdAt))}</div></td><td>${probs}</td>` + `<td>${esc(window.getStatus(r.status).label)}${tech ? `<div class="sm">${esc(tech)}</div>` : ""}</td><td class="r">${daysOf(r.createdAt)} วัน</td></tr>`;
+      }).join("");
+      const blanks = Array.from({
+        length: BLANK_ROWS
+      }).map(() => `<tr class="blank"><td></td><td></td><td></td><td></td><td></td></tr>`).join("");
+      const head = g.none ? "ไม่ระบุเครื่องจักร" : `<span class="mono">${esc(g.code)}</span> ${esc(g.name)}`;
+      const sub = [g.sub, g.serial ? `S/N ${g.serial}` : "", g.project ? window.projectShort(g.project) : "", g.driver].filter(Boolean).map(esc).join(" · ");
+      return `<div class="card"><div class="hd"><div><div class="ttl">${head}</div>${sub ? `<div class="sm">${sub}</div>` : ""}</div>` + `<div class="tags">ค้าง ${g.repairs.length} ใบ · อาการค้าง ${g.openProblems} · นานสุด ${g.oldest} วัน</div></div>` + `<table><colgroup><col style="width:6%"><col style="width:24%"><col style="width:44%"><col style="width:17%"><col style="width:9%"></colgroup>` + `<thead><tr><th>#</th><th>เลขที่ / วันที่แจ้ง</th><th>อาการ/ปัญหา</th><th>สถานะ / ผู้รับผิดชอบ</th><th class="r">ค้าง</th></tr></thead>` + `<tbody>${rows}${blanks}</tbody></table></div>`;
+    }).join("");
+    const html = `<!doctype html><html lang="th"><head><meta charset="utf-8"><title>สรุปรายการซ่อมค้างแต่ละคัน</title>
+<link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+@page{size:A4 landscape;margin:8mm}
+*{box-sizing:border-box}
+body{font-family:'Sarabun','Kanit',sans-serif;font-size:11.5px;color:#000;margin:0}
+.top{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:1.5px solid #000;padding-bottom:4px;margin-bottom:6px}
+.top h1{font-size:17px;margin:0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:5mm 6mm;align-items:start}
+.card{break-inside:avoid;page-break-inside:avoid;border:1px solid #000}
+.hd{display:flex;justify-content:space-between;gap:8px;padding:4px 6px;background:#eee;border-bottom:1px solid #000;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.ttl{font-weight:700;font-size:13px}.tags{font-size:11px;white-space:nowrap;align-self:center}
+.sm{font-size:10px;color:#333}.mono{font-family:Consolas,monospace}
+table{width:100%;border-collapse:collapse;table-layout:fixed}
+th,td{border:1px solid #888;padding:2px 4px;vertical-align:top;text-align:left;word-wrap:break-word}
+th{font-weight:600;background:#f6f6f6;font-size:10.5px}
+td.c,th.c{text-align:center}td.r,th.r{text-align:right;white-space:nowrap}
+tr.blank td{height:7.5mm}
+.fin{text-decoration:line-through;color:#777}
+</style></head><body>
+<div class="top"><h1>สรุปรายการซ่อมค้างแต่ละคัน</h1><div class="sm">${esc(filt)} · ${shown.filter(g => !g.none).length} คัน · ${totalTickets} ใบ · พิมพ์ ${esc(window.__DATA.fmtDateTime(new Date()))}</div></div>
+<div class="grid">${cards}</div></body></html>`;
+    w.document.open();
+    w.document.write(html);
+    w.document.close();
+    w.focus();
+    w.onload = () => {
+      try {
+        w.print();
+      } catch (e) {}
+    };
+    setTimeout(() => {
+      try {
+        w.print();
+      } catch (e) {}
+    }, 800);
+  };
+  const th = {
+    padding: "8px 12px",
+    textAlign: "left",
+    color: "var(--muted)",
+    fontWeight: 500,
+    fontSize: 12,
+    borderBottom: "1px solid var(--line-soft)",
+    whiteSpace: "nowrap"
+  };
+  const td = {
+    padding: "9px 12px",
+    verticalAlign: "top",
+    fontSize: 13
+  };
+  return React.createElement(React.Fragment, null, React.createElement("div", {
+    className: "stats",
+    style: {
+      display: "grid",
+      gridTemplateColumns: "repeat(auto-fit,minmax(170px,1fr))",
+      gap: 12,
+      marginBottom: 16
+    }
+  }, [{
+    l: "คันที่มีงานค้าง",
+    v: vehicles,
+    i: "fa-truck-front",
+    c: "#1E40AF"
+  }, {
+    l: "ใบแจ้งซ่อมค้างทั้งหมด",
+    v: totalTickets,
+    i: "fa-clipboard-list",
+    c: "#7C3AED"
+  }, {
+    l: "อาการที่ยังไม่เสร็จ",
+    v: openProblems,
+    i: "fa-screwdriver-wrench",
+    c: "#D97706"
+  }, {
+    l: "คันที่ค้างเกิน 30 วัน",
+    v: over30,
+    i: "fa-triangle-exclamation",
+    c: over30 ? "#DC2626" : "#64748B"
+  }].map(x => React.createElement("div", {
+    key: x.l,
+    className: "card",
+    style: {
+      padding: "14px 16px",
+      display: "flex",
+      alignItems: "center",
+      gap: 12
+    }
+  }, React.createElement("span", {
+    style: {
+      width: 40,
+      height: 40,
+      borderRadius: 10,
+      display: "grid",
+      placeItems: "center",
+      background: x.c + "1A",
+      color: x.c,
+      fontSize: 17
+    }
+  }, React.createElement("i", {
+    className: `fa-solid ${x.i}`
+  })), React.createElement("div", null, React.createElement("div", {
+    style: {
+      fontSize: 12.5,
+      color: "var(--muted)"
+    }
+  }, x.l), React.createElement("div", {
+    style: {
+      fontSize: 22,
+      fontWeight: 700
+    }
+  }, x.v.toLocaleString("th-TH")))))), React.createElement("div", {
+    className: "card"
+  }, React.createElement("div", {
+    className: "filters",
+    style: {
+      flexWrap: "wrap"
+    }
+  }, React.createElement("div", {
+    className: "search-input"
+  }, React.createElement("i", {
+    className: "fa-solid fa-magnifying-glass"
+  }), React.createElement("input", {
+    placeholder: "\u0E04\u0E49\u0E19\u0E2B\u0E32 \u0E23\u0E2B\u0E31\u0E2A / \u0E0A\u0E37\u0E48\u0E2D\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07 / \u0E40\u0E25\u0E02\u0E17\u0E35\u0E48\u0E43\u0E1A\u0E07\u0E32\u0E19 / \u0E2D\u0E32\u0E01\u0E32\u0E23 / \u0E1C\u0E39\u0E49\u0E41\u0E08\u0E49\u0E07...",
+    value: q,
+    onChange: e => setQ(e.target.value)
+  })), React.createElement("select", {
+    value: proj,
+    onChange: e => setProj(e.target.value),
+    style: {
+      padding: "9px 12px",
+      border: "1px solid var(--line)",
+      borderRadius: 10,
+      background: "#fff",
+      fontFamily: "inherit"
+    }
+  }, React.createElement("option", {
+    value: ""
+  }, "\u0E17\u0E38\u0E01\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23"), projects.map(p => React.createElement("option", {
+    key: p,
+    value: p
+  }, window.projectShort(p)))), React.createElement("select", {
+    value: st,
+    onChange: e => setSt(e.target.value),
+    style: {
+      padding: "9px 12px",
+      border: "1px solid var(--line)",
+      borderRadius: 10,
+      background: "#fff",
+      fontFamily: "inherit"
+    }
+  }, React.createElement("option", {
+    value: ""
+  }, "\u0E17\u0E38\u0E01\u0E2A\u0E16\u0E32\u0E19\u0E30\u0E17\u0E35\u0E48\u0E04\u0E49\u0E32\u0E07"), openStatuses.map(s => React.createElement("option", {
+    key: s.key,
+    value: s.key
+  }, s.label))), React.createElement("select", {
+    value: sort,
+    onChange: e => setSort(e.target.value),
+    style: {
+      padding: "9px 12px",
+      border: "1px solid var(--line)",
+      borderRadius: 10,
+      background: "#fff",
+      fontFamily: "inherit"
+    }
+  }, React.createElement("option", {
+    value: "count"
+  }, "\u0E40\u0E23\u0E35\u0E22\u0E07: \u0E43\u0E1A\u0E04\u0E49\u0E32\u0E07\u0E21\u0E32\u0E01\u0E2A\u0E38\u0E14"), React.createElement("option", {
+    value: "oldest"
+  }, "\u0E40\u0E23\u0E35\u0E22\u0E07: \u0E04\u0E49\u0E32\u0E07\u0E19\u0E32\u0E19\u0E2A\u0E38\u0E14"), React.createElement("option", {
+    value: "code"
+  }, "\u0E40\u0E23\u0E35\u0E22\u0E07: \u0E23\u0E2B\u0E31\u0E2A\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07")), React.createElement("div", {
+    className: "spacer"
+  }), React.createElement("button", {
+    className: "btn btn-ghost",
+    onClick: toggleAll,
+    disabled: !shown.length
+  }, React.createElement("i", {
+    className: `fa-solid ${allClosed ? "fa-angles-down" : "fa-angles-up"}`
+  }), " ", allClosed ? "กางทั้งหมด" : "ย่อทั้งหมด"), React.createElement("button", {
+    className: "btn btn-ghost",
+    onClick: printSheet,
+    title: "\u0E1E\u0E34\u0E21\u0E1E\u0E4C A4 \u0E41\u0E19\u0E27\u0E19\u0E2D\u0E19 2 \u0E04\u0E2D\u0E25\u0E31\u0E21\u0E19\u0E4C \u0E1E\u0E23\u0E49\u0E2D\u0E21\u0E41\u0E16\u0E27\u0E27\u0E48\u0E32\u0E07\u0E44\u0E27\u0E49\u0E40\u0E02\u0E35\u0E22\u0E19"
+  }, React.createElement("i", {
+    className: "fa-solid fa-print"
+  }), " \u0E1E\u0E34\u0E21\u0E1E\u0E4C"), React.createElement("button", {
+    className: "btn btn-ghost",
+    onClick: exportExcel
+  }, React.createElement("i", {
+    className: "fa-solid fa-file-excel",
+    style: {
+      color: "#16A34A"
+    }
+  }), " Excel")), shown.length === 0 ? React.createElement("div", {
+    className: "empty"
+  }, React.createElement("i", {
+    className: "fa-solid fa-circle-check",
+    style: {
+      color: "#10B981"
+    }
+  }), React.createElement("div", {
+    className: "t"
+  }, groups.length ? "ไม่พบรายการที่ตรงกับตัวกรอง" : "ไม่มีงานซ่อมค้าง"), React.createElement("div", null, groups.length ? "ลองเปลี่ยนคำค้นหรือตัวกรอง" : "ใบแจ้งซ่อมทุกใบปิดงานแล้ว")) : React.createElement("div", {
+    style: {
+      display: "grid",
+      gridTemplateColumns: "repeat(auto-fit,minmax(min(100%,560px),1fr))",
+      gap: 12,
+      padding: 16,
+      alignItems: "start"
+    }
+  }, shown.map(g => {
+    const isOpen = !closed[g.key];
+    return React.createElement("div", {
+      key: g.key,
+      style: {
+        border: "1px solid var(--line)",
+        borderRadius: 12,
+        overflow: "hidden",
+        background: "#fff"
+      }
+    }, React.createElement("div", {
+      onClick: () => setClosed(c => ({
+        ...c,
+        [g.key]: !c[g.key]
+      })),
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 12,
+        flexWrap: "wrap",
+        padding: "12px 16px",
+        cursor: "pointer",
+        background: isOpen ? "#FAFBFC" : "#fff",
+        borderBottom: isOpen ? "1px solid var(--line)" : "none"
+      }
+    }, React.createElement("i", {
+      className: `fa-solid fa-chevron-${isOpen ? "down" : "right"}`,
+      style: {
+        color: "var(--muted)",
+        fontSize: 12,
+        width: 12
+      }
+    }), React.createElement("span", {
+      style: {
+        width: 36,
+        height: 36,
+        borderRadius: 9,
+        display: "grid",
+        placeItems: "center",
+        flexShrink: 0,
+        background: g.none ? "#F1F5F9" : g.isAsset ? "#F5F3FF" : "var(--accent-soft)",
+        color: g.none ? "#64748B" : g.isAsset ? "#6D28D9" : "var(--primary)"
+      }
+    }, React.createElement("i", {
+      className: `fa-solid ${g.none ? "fa-circle-question" : g.isAsset ? "fa-boxes-stacked" : "fa-truck-front"}`
+    })), React.createElement("div", {
+      style: {
+        flex: "1 1 200px",
+        minWidth: 0
+      }
+    }, React.createElement("div", {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 8,
+        flexWrap: "wrap"
+      }
+    }, g.none ? React.createElement("span", {
+      style: {
+        fontWeight: 600
+      }
+    }, "\u0E44\u0E21\u0E48\u0E23\u0E30\u0E1A\u0E38\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23") : React.createElement("span", {
+      className: "mono",
+      style: {
+        fontWeight: 600,
+        fontSize: 13.5,
+        color: g.isAsset ? "#6D28D9" : "var(--primary)"
+      }
+    }, g.code || "—"), g.name && React.createElement("span", {
+      style: {
+        fontWeight: 600
+      }
+    }, g.name), g.isAsset && React.createElement("span", {
+      style: {
+        fontSize: 11,
+        padding: "1px 7px",
+        borderRadius: 999,
+        background: "#EDE9FE",
+        color: "#6D28D9"
+      }
+    }, "\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19")), React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: "var(--muted)",
+        marginTop: 2,
+        display: "flex",
+        gap: 10,
+        flexWrap: "wrap"
+      }
+    }, g.sub && React.createElement("span", null, g.sub), g.serial && React.createElement("span", null, "S/N ", g.serial), g.project && React.createElement("span", null, React.createElement("i", {
+      className: "fa-solid fa-diagram-project",
+      style: {
+        marginRight: 4
+      }
+    }), window.projectShort(g.project)), g.driver && React.createElement("span", null, React.createElement("i", {
+      className: "fa-solid fa-user",
+      style: {
+        marginRight: 4
+      }
+    }), g.driver))), React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 8,
+        flexWrap: "wrap",
+        alignItems: "center"
+      }
+    }, React.createElement("span", {
+      style: {
+        fontSize: 12.5,
+        fontWeight: 600,
+        padding: "4px 11px",
+        borderRadius: 999,
+        background: "#FEE2E2",
+        color: "#B91C1C"
+      }
+    }, "\u0E04\u0E49\u0E32\u0E07 ", g.repairs.length, " \u0E43\u0E1A"), React.createElement("span", {
+      style: {
+        fontSize: 12,
+        padding: "4px 10px",
+        borderRadius: 999,
+        background: "#F1F5F9",
+        color: "#334155"
+      }
+    }, "\u0E2D\u0E32\u0E01\u0E32\u0E23\u0E04\u0E49\u0E32\u0E07 ", g.openProblems), React.createElement("span", {
+      style: {
+        fontSize: 12,
+        fontWeight: 500,
+        padding: "4px 10px",
+        borderRadius: 999,
+        background: ageColor(g.oldest) + "1A",
+        color: ageColor(g.oldest)
+      }
+    }, React.createElement("i", {
+      className: "fa-regular fa-clock",
+      style: {
+        marginRight: 4
+      }
+    }), "\u0E04\u0E49\u0E32\u0E07\u0E19\u0E32\u0E19\u0E2A\u0E38\u0E14 ", g.oldest, " \u0E27\u0E31\u0E19"))), isOpen && React.createElement("div", {
+      className: "table-scroll",
+      style: {
+        overflowX: "auto",
+        WebkitOverflowScrolling: "touch"
+      }
+    }, React.createElement("table", {
+      style: {
+        width: "100%",
+        minWidth: 500,
+        borderCollapse: "collapse",
+        tableLayout: "fixed"
+      }
+    }, React.createElement("colgroup", null, React.createElement("col", {
+      style: {
+        width: 34
+      }
+    }), React.createElement("col", {
+      style: {
+        width: "25%"
+      }
+    }), React.createElement("col", null), React.createElement("col", {
+      style: {
+        width: "22%"
+      }
+    }), React.createElement("col", {
+      style: {
+        width: 58
+      }
+    })), React.createElement("thead", null, React.createElement("tr", {
+      style: {
+        background: "#fff"
+      }
+    }, React.createElement("th", {
+      style: {
+        ...th,
+        textAlign: "center"
+      }
+    }, "#"), React.createElement("th", {
+      style: th
+    }, "\u0E40\u0E25\u0E02\u0E17\u0E35\u0E48 / \u0E27\u0E31\u0E19\u0E17\u0E35\u0E48\u0E41\u0E08\u0E49\u0E07"), React.createElement("th", {
+      style: th
+    }, "\u0E2D\u0E32\u0E01\u0E32\u0E23/\u0E1B\u0E31\u0E0D\u0E2B\u0E32"), React.createElement("th", {
+      style: th
+    }, "\u0E2A\u0E16\u0E32\u0E19\u0E30 / \u0E1C\u0E39\u0E49\u0E23\u0E31\u0E1A\u0E1C\u0E34\u0E14\u0E0A\u0E2D\u0E1A"), React.createElement("th", {
+      style: {
+        ...th,
+        textAlign: "right"
+      }
+    }, "\u0E04\u0E49\u0E32\u0E07"))), React.createElement("tbody", null, g.repairs.map((r, i) => {
+      const probs = window.getProblems(r);
+      const d = daysOf(r.createdAt);
+      const tech = window.getUser(r.assignedId);
+      return React.createElement("tr", {
+        key: r.id,
+        onClick: () => setDetail(r),
+        style: {
+          cursor: "pointer",
+          borderTop: "1px solid var(--line-soft)"
+        },
+        title: "\u0E14\u0E39\u0E23\u0E32\u0E22\u0E25\u0E30\u0E40\u0E2D\u0E35\u0E22\u0E14\u0E43\u0E1A\u0E41\u0E08\u0E49\u0E07\u0E0B\u0E48\u0E2D\u0E21"
+      }, React.createElement("td", {
+        style: {
+          ...td,
+          textAlign: "center",
+          color: "var(--muted)"
+        }
+      }, i + 1), React.createElement("td", {
+        style: td
+      }, React.createElement("span", {
+        className: "ticket-id",
+        style: {
+          fontSize: 11.5,
+          whiteSpace: "nowrap"
+        }
+      }, r.running || r.id), React.createElement("div", {
+        style: {
+          fontSize: 11.5,
+          color: "var(--muted)",
+          marginTop: 3
+        }
+      }, window.fmtDateTH ? window.fmtDateTH(r.createdAt) : window.__DATA.fmtDate(r.createdAt), (!g.project || r.project !== g.project) && r.project ? ` · ${window.projectShort(r.project)}` : "")), React.createElement("td", {
+        style: td
+      }, React.createElement("div", {
+        style: {
+          display: "grid",
+          gap: 3
+        }
+      }, probs.map((p, pi) => {
+        const fin = p.status === "done" || p.status === "cancel";
+        return React.createElement("div", {
+          key: pi,
+          style: {
+            display: "flex",
+            gap: 6,
+            alignItems: "baseline",
+            opacity: fin ? .55 : 1
+          }
+        }, React.createElement("span", {
+          style: {
+            color: "var(--muted)",
+            fontSize: 12,
+            minWidth: 14
+          }
+        }, pi + 1, "."), React.createElement("span", {
+          style: {
+            flex: 1,
+            minWidth: 0,
+            overflowWrap: "anywhere",
+            textDecoration: fin ? "line-through" : "none"
+          }
+        }, p.text));
+      }))), React.createElement("td", {
+        style: td
+      }, React.createElement(Badge, {
+        status: r.status
+      }), React.createElement("div", {
+        style: {
+          fontSize: 11.5,
+          color: tech ? "var(--text)" : "var(--muted)",
+          marginTop: 4
+        }
+      }, tech ? tech.name : "ยังไม่มอบหมาย")), React.createElement("td", {
+        style: {
+          ...td,
+          textAlign: "right",
+          whiteSpace: "nowrap",
+          fontWeight: 600,
+          color: ageColor(d)
+        }
+      }, d, " \u0E27\u0E31\u0E19"));
+    }), Array.from({
+      length: BLANK_ROWS
+    }).map((_, bi) => React.createElement("tr", {
+      key: "blank" + bi,
+      style: {
+        borderTop: "1px dashed var(--line)"
+      }
+    }, React.createElement("td", {
+      style: {
+        height: 34
+      }
+    }), React.createElement("td", null), React.createElement("td", null), React.createElement("td", null), React.createElement("td", null)))))));
+  }))), detail && React.createElement(window.RepairDetail, {
+    r: detail,
+    user: user,
+    onClose: () => {
+      setDetail(null);
+      setTick(t => t + 1);
+    },
+    onQuick: null,
+    onEdit: null,
+    onEditParts: null,
+    onProblems: () => setTick(t => t + 1),
+    onUpdated: () => setTick(t => t + 1),
+    onDeleted: () => setTick(t => t + 1)
+  }));
+}
+window.RepairBacklog = RepairBacklog;
 window.pmRecordDialog = async function (m, user) {
   const esc = v => String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
   const d = new Date();
@@ -29902,6 +30595,10 @@ function App() {
       t: "แผนบำรุงรักษา (PM)",
       c: "สรุปแผน PM ของเครื่องจักรทุกเครื่อง · เกินกำหนด / ใกล้ถึง / แผนรายเดือน"
     },
+    "repair-backlog": {
+      t: "สรุปรายการซ่อมค้างแต่ละคัน",
+      c: "ใบแจ้งซ่อมที่ยังไม่ปิดงาน รวมไว้ตามเครื่องจักร/ทรัพย์สิน · กดใบงานเพื่อดูรายละเอียด"
+    },
     "spare-parts": {
       t: "อะไหล่ที่ใช้ซ่อม",
       c: "สรุปอะไหล่ที่ใช้จากทุกใบแจ้งซ่อม · ค่าใช้จ่ายและแหล่งซื้อ"
@@ -29988,6 +30685,9 @@ function App() {
       goTo: setPage
     });
     if (safePage === "repairs") return React.createElement(Repairs, {
+      user: activeUser
+    });
+    if (safePage === "repair-backlog") return React.createElement(RepairBacklog, {
       user: activeUser
     });
     if (safePage === "spare-parts") return React.createElement(SpareParts, {
