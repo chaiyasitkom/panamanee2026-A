@@ -926,6 +926,63 @@ async function _logDelete(entry) {
   } catch (e) { /* บันทึก log ไม่สำเร็จ ไม่ควรทำให้การลบล้มเหลว */ }
 }
 
+// ===== สำรองข้อมูลก่อนลบ → กู้คืนได้ =====
+// ทุกการลบ (Admin ลบเอง หรืออนุมัติคำขอลบ) เก็บสำเนาข้อมูลเดิมไว้ที่ /deleteBackups ก่อน แล้วค่อยลบจริง
+// กู้คืน = เขียนสำเนากลับที่เดิม · ทำได้เฉพาะ Admin ที่เมนู การแจ้งเตือน → กู้คืนข้อมูล
+const _BACKUP_PATHS = {
+  deleteProject:       p => [['main',  '/projects/' + p.id]],
+  deleteUser:          p => [['main',  '/users/' + p.id]],
+  deleteCategory:      p => [['main',  '/categories/' + p.id]],
+  deleteMachine:       p => [['main',  '/machines/' + p.id]],
+  deleteRepair:        p => [['main',  '/repairs/' + p.id]],
+  deleteWithdrawal:    p => [['main',  '/withdrawals/' + p.key]],
+  deleteAssetRegistry: p => [['asset', '/assets/' + p.key]],
+  deleteDeliveryOrder: p => [['asset', '/deliveryOrders/' + p.key]],
+  deleteStockItem:     p => [['main',  '/stockItems/' + p.key]],
+  deleteGeneralRecord: p => [['main',  '/generalRecords/' + p.key]],
+};
+const _dbOf = (w) => (w === 'asset' ? _assetDb : _db);
+
+async function _execDeleteWithBackup(action, payload, meta) {
+  const op = _DELETE_OPS[action];
+  const items = [];
+  try {
+    if (action === 'deleteTransferEntry') {
+      // ประวัติการย้ายเป็นแถวหนึ่งใน array ของเครื่องจักร — เก็บเฉพาะแถวที่ถูกลบ
+      const raw = (await _db.ref('/machines/' + payload.machineId + '/transferHistory').get()).val();
+      const arr = Array.isArray(raw) ? raw : Object.values(raw || {});
+      let idx = (typeof payload.index === 'number' && arr[payload.index] && String(arr[payload.index].when || '') === String(payload.when || '')) ? payload.index : -1;
+      if (idx < 0) idx = arr.findIndex(t => t && String(t.when || '') === String(payload.when || '') && String(t.to || '') === String(payload.to || ''));
+      if (idx >= 0) items.push({ type: 'transfer', db: 'main', path: '/machines/' + payload.machineId + '/transferHistory', value: arr[idx] });
+    } else {
+      for (const [w, path] of (_BACKUP_PATHS[action] ? _BACKUP_PATHS[action](payload) : [])) {
+        const v = (await _dbOf(w).ref(path).get()).val();
+        if (v != null) items.push({ db: w, path, value: v });
+      }
+    }
+  } catch (e) { /* อ่านสำรองไม่ได้ก็ยังลบตามคำสั่ง แต่รายการนี้จะกู้คืนไม่ได้ */ }
+
+  const result = await op.exec(payload);
+
+  let backupId = '';
+  if (items.length) {
+    try {
+      const ref = _db.ref('/deleteBackups').push();
+      backupId = ref.key;
+      await ref.set(JSON.parse(JSON.stringify({
+        id: backupId, action,
+        entityLabel: (meta && meta.entityLabel) || op.label,
+        targetKey: (meta && meta.targetKey) || '', targetName: (meta && meta.targetName) || '', project: (meta && meta.project) || '',
+        items, deletedAt: new Date().toISOString(),
+        via: (meta && meta.via) || '', byId: (meta && meta.byId) || '', byName: (meta && meta.byName) || '',
+        requestId: (meta && meta.requestId) || '', requesterName: (meta && meta.requesterName) || '', reason: (meta && meta.reason) || '',
+        restored: false,
+      })));
+    } catch (e) { backupId = ''; }
+  }
+  return { result, backupId };
+}
+
 // ===== อัปเดตข้อมูลที่ลิงก์กันอยู่ (cascade) =====
 // แก้ชื่อโครงการ / เครื่องจักร / ทรัพย์สิน แล้วตามไปแก้ทุกรายการที่อ้างถึง ให้ข้อมูลทั้งระบบตรงกันเสมอ
 // ไม่แก้: เลขที่เอกสาร (เลขใบแจ้งซ่อม / ใบส่งของ / ใบเบิก) และ log ประวัติ (ล็อกอิน / กิจกรรม / การลบ)
@@ -1114,14 +1171,18 @@ async function api(action, payload = {}) {
       if (role !== 'Admin') {
         throw new Error('เฉพาะผู้ดูแลระบบ (Admin) เท่านั้นที่ลบข้อมูลได้ · กรุณาส่งคำขออนุมัติลบ');
       }
-      const result = await _DELETE_OPS[action].exec(payload);
       const targetKey = _delTargetKey(action, payload);
+      const { result, backupId } = await _execDeleteWithBackup(action, payload, {
+        via: 'admin', entityLabel: _DELETE_OPS[action].label, targetKey, targetName: payload.targetName || '',
+        project: payload.project || '', byId: by.id || '', byName: by.name || '',
+      });
       await _logDelete({
         action, via: 'admin',
         entityLabel: _DELETE_OPS[action].label,
         targetKey,
         targetName: payload.targetName || '',
         byId: by.id || '', byName: by.name || '', byRole: role,
+        backupId: backupId || '',
       });
       // ถ้ามีคำขอลบรายการเดียวกันค้างอยู่ ให้ปิดคำขอนั้นด้วย จะได้ไม่ค้างเป็นตัวเลขบนกระดิ่ง
       try {
@@ -1226,6 +1287,7 @@ async function api(action, payload = {}) {
       const op = isEdit ? _CHANGE_OPS[rec.action] : _DELETE_OPS[rec.action];
       if (!op) throw new Error(isEdit ? 'ไม่รองรับการแก้ไขข้อมูลประเภทนี้' : 'ไม่รองรับการลบข้อมูลประเภทนี้');
       let result = null;
+      let backupId = '';
       try {
         // อนุมัติแก้ไข = สั่งงานตัวเดียวกับที่ Admin กดแก้เอง (เช่น updateRepair) จึงผ่าน ALLOW list เดิมทุกอย่าง
         result = isEdit
@@ -1234,7 +1296,14 @@ async function api(action, payload = {}) {
               by: by.name || 'ผู้ดูแลระบบ',
               note: 'อนุมัติคำขอแก้ไขของ ' + (rec.requesterName || 'ผู้แจ้ง'),
             })
-          : await op.exec(rec.payload || {});
+          : await (async () => {
+              const r = await _execDeleteWithBackup(rec.action, rec.payload || {}, {
+                via: 'approved', requestId: rec.id, entityLabel: rec.entityLabel, targetKey: rec.targetKey, targetName: rec.targetName,
+                project: rec.project, byId: by.id || '', byName: by.name || '', requesterName: rec.requesterName, reason: rec.reason,
+              });
+              backupId = r.backupId;
+              return r.result;
+            })();
       } catch (e) {
         // ทำไม่สำเร็จ = คำขอต้องยังค้างอยู่ ไม่ตีตราว่าอนุมัติแล้ว
         await ref.update({ lastError: String((e && e.message) || e) });
@@ -1245,6 +1314,7 @@ async function api(action, payload = {}) {
         decidedAt: new Date().toISOString(),
         decidedById: by.id || '', decidedByName: by.name || '',
         decideNote: String(note || ''), lastError: null,
+        ...(backupId ? { backupId } : {}),
       };
       await ref.update(patch);
       // /deleteLogs เก็บเฉพาะหลักฐานการลบ — คำขอแก้ไขไม่ต้องลง ไม่งั้นรายงานการลบจะเพี้ยน
@@ -1253,8 +1323,65 @@ async function api(action, payload = {}) {
         entityLabel: rec.entityLabel, targetKey: rec.targetKey, targetName: rec.targetName,
         byId: by.id || '', byName: by.name || '', byRole: 'Admin',
         requesterId: rec.requesterId, requesterName: rec.requesterName, reason: rec.reason,
+        backupId: backupId || '',
       });
       return { ...rec, ...patch, result };
+    }
+
+    // ── กู้คืนข้อมูลที่ถูกลบ ──────────────────────────────────────────────
+    case 'listDeleteBackups': {
+      const all = Object.values(((await _db.ref('/deleteBackups').get()).val()) || {}).filter(Boolean);
+      // ส่งเฉพาะข้อมูลสรุป ไม่ส่งสำเนาข้อมูลทั้งก้อน (อาจใหญ่)
+      return all.map(b => { const { items, ...rest } = b; return { ...rest, itemCount: (Array.isArray(items) ? items : Object.values(items || {})).length }; })
+        .sort((a, b) => String(b.deletedAt || '').localeCompare(String(a.deletedAt || '')));
+    }
+
+    case 'restoreDeleted': {
+      const { id, overwrite } = payload;
+      const by = payload.by || {};
+      if (String(by.role || '') !== 'Admin') throw new Error('เฉพาะผู้ดูแลระบบ (Admin) เท่านั้นที่กู้คืนข้อมูลได้');
+      const ref = _db.ref('/deleteBackups/' + id);
+      const b = (await ref.get()).val();
+      if (!b) throw new Error('ไม่พบข้อมูลสำรองนี้');
+      if (b.restored) throw new Error('รายการนี้ถูกกู้คืนไปแล้ว');
+      const items = (Array.isArray(b.items) ? b.items : Object.values(b.items || {})).filter(Boolean);
+      if (!items.length) throw new Error('ไม่มีข้อมูลสำรองให้กู้คืน');
+      // มีข้อมูลใหม่อยู่ที่เดิมแล้ว (เช่น สร้างรหัสซ้ำหลังลบ) → ถามก่อนเขียนทับ
+      const conflicts = [];
+      for (const it of items) {
+        if (it.type === 'transfer') {
+          const mPath = String(it.path).replace(/\/transferHistory$/, '');
+          if (!(await _db.ref(mPath).get()).exists()) throw new Error('เครื่องจักรของประวัติการย้ายนี้ถูกลบไปแล้ว — กู้คืนเครื่องจักรก่อน แล้วค่อยกู้คืนประวัติการย้าย');
+          continue;
+        }
+        if ((await _dbOf(it.db).ref(it.path).get()).exists()) conflicts.push(it.path);
+      }
+      if (conflicts.length && !overwrite) return { conflict: true, paths: conflicts };
+      for (const it of items) {
+        if (it.type === 'transfer') {
+          const r2 = _db.ref(it.path);
+          const raw = (await r2.get()).val();
+          const arr = Array.isArray(raw) ? raw.slice() : Object.values(raw || {});
+          const e = it.value || {};
+          const dup = arr.some(t => t && String(t.when || '') === String(e.when || '') && String(t.to || '') === String(e.to || '') && String(t.from || '') === String(e.from || ''));
+          if (!dup) {
+            arr.push(e);
+            arr.sort((x, y) => new Date((x && x.when) || 0) - new Date((y && y.when) || 0));
+            await r2.set(arr);
+          }
+        } else {
+          await _dbOf(it.db).ref(it.path).set(it.value);
+        }
+      }
+      const when = new Date().toISOString();
+      await ref.update({ restored: true, restoredAt: when, restoredById: by.id || '', restoredByName: by.name || '' });
+      if (b.requestId) { try { await _db.ref('/deleteRequests/' + b.requestId).update({ restoredAt: when, restoredByName: by.name || '' }); } catch (e) {} }
+      await _logDelete({
+        action: b.action, via: 'restored', backupId: id, requestId: b.requestId || '',
+        entityLabel: b.entityLabel, targetKey: b.targetKey, targetName: b.targetName,
+        byId: by.id || '', byName: by.name || '', byRole: 'Admin',
+      });
+      return { restored: true, action: b.action };
     }
 
     case 'rejectDelete': {
@@ -2303,7 +2430,7 @@ const ACT_LABELS = {
   deleteProject:"ลบโครงการ", deleteUser:"ลบผู้ใช้งาน", deleteCategory:"ลบหมวดหมู่", deleteMachine:"ลบเครื่องจักร", deleteRepair:"ลบใบแจ้งซ่อม",
   deleteWithdrawal:"ลบใบขอเบิก", deleteAssetRegistry:"ลบทรัพย์สิน", deleteDeliveryOrder:"ลบใบส่งของ", deleteStockItem:"ลบรายการสต๊อก", deleteTransferEntry:"ลบประวัติการย้าย",
   saveGeneralRecord:"บันทึกข้อมูลทั่วไป", uploadGeneralFile:"อัปโหลดรูป/ไฟล์ข้อมูลทั่วไป", deleteGeneralRecord:"ลบข้อมูลทั่วไป",
-  requestDelete:"ส่งคำขออนุมัติลบ", requestChange:"ส่งคำขออนุมัติแก้ไข", approveDelete:"อนุมัติคำขอ", rejectDelete:"ไม่อนุมัติคำขอ",
+  requestDelete:"ส่งคำขออนุมัติลบ", restoreDeleted:"กู้คืนข้อมูลที่ถูกลบ", requestChange:"ส่งคำขออนุมัติแก้ไข", approveDelete:"อนุมัติคำขอ", rejectDelete:"ไม่อนุมัติคำขอ",
 };
 const ACT_SKIP = /^(load|get|list|bootstrap|login|logUnlock|verifyPassword|logActivity)/;
 const ACT_KIND = (a) => /^delete/.test(a) ? "delete" : /^(approve|reject)/.test(a) ? "approve" : /^request/.test(a) ? "request" : /^(create|createRepair)/.test(a) ? "create" : "update";
@@ -3707,14 +3834,14 @@ window.deleteWithApproval = async function(opts){
   if(user.role === "Admin"){
     const r = await Swal.fire({
       title: `ลบ${label}?`,
-      html: confirmHtml || `${nameLine}${infoLine}<div style="color:#64748B;font-size:13px;margin-top:6px">${warnHtml || "การลบไม่สามารถกู้คืนได้"}</div>`,
+      html: confirmHtml || `${nameLine}${infoLine}<div style="color:#64748B;font-size:13px;margin-top:6px">${warnHtml || "กู้คืนได้ภายหลังที่เมนู การแจ้งเตือน → กู้คืนข้อมูล"}</div>`,
       icon: "warning", showCancelButton: true,
       confirmButtonText: "ใช่, ลบเลย", cancelButtonText: "ยกเลิก", confirmButtonColor: "#EF4444",
     });
     if(!r.isConfirmed) return false;
     // Admin ลบได้ทันทีโดยไม่ต้องรออนุมัติ จึงต้องกรอกรหัสผ่านยืนยันตัวตนซ้ำทุกครั้ง กันลบพลาด/กันคนอื่นใช้เครื่องที่เปิดค้างไว้
     const ok = await window.confirmWithPassword(user, {
-      html: `ยืนยันการลบ<b> ${label}${targetName ? " · " + targetName : ""}</b><div style="margin-top:4px">การลบไม่สามารถกู้คืนได้</div>`,
+      html: `ยืนยันการลบ<b> ${label}${targetName ? " · " + targetName : ""}</b><div style="margin-top:4px">กู้คืนได้ภายหลังที่เมนู การแจ้งเตือน → กู้คืนข้อมูล</div>`,
     });
     if(!ok) return false;
     try{
@@ -3790,6 +3917,45 @@ function DeleteApprovals({user}){
   const [q,setQ] = React.useState("");
   const isAdmin = user.role === "Admin";
 
+  // ข้อมูลที่ถูกลบซึ่งมีสำเนาเก็บไว้ (กู้คืนได้) — Admin เท่านั้น
+  const [backups,setBackups] = React.useState(null);
+  const loadBackups = React.useCallback(()=>{
+    if(!isAdmin) return;
+    window.api("listDeleteBackups").then(setBackups).catch(()=>setBackups([]));
+  },[isAdmin]);
+  React.useEffect(()=>{ loadBackups(); },[loadBackups, mine.filter(r=>r.status==="approved").length]);
+  const backupById = React.useMemo(()=>Object.fromEntries((backups||[]).map(b=>[b.id,b])),[backups]);
+  const restore = async (b) => {
+    const r = await Swal.fire({
+      title:"กู้คืนข้อมูลนี้?", icon:"question",
+      html:`<div style="text-align:left;font-size:14px"><b>${escReq(b.entityLabel||"ข้อมูล")}</b> · ${escReq(b.targetName||b.targetKey||"-")}
+        <div style="color:#64748B;font-size:13px;margin-top:4px">ลบเมื่อ ${escReq(window.__DATA.fmtDateTime(b.deletedAt))} โดย ${escReq(b.byName||"-")}</div>
+        <div style="font-size:13px;margin-top:8px">ข้อมูลจะกลับไปอยู่ที่เดิมตามสภาพ ณ ตอนที่ถูกลบ</div></div>`,
+      showCancelButton:true, confirmButtonText:"กู้คืน", cancelButtonText:"ยกเลิก", confirmButtonColor:"#047857",
+    });
+    if(!r.isConfirmed) return;
+    setBusy("bk:"+b.id);
+    try{
+      let res = await window.api("restoreDeleted",{ id:b.id, by:{id:user.id,name:user.name,role:user.role} });
+      if(res && res.conflict){
+        const c = await Swal.fire({ icon:"warning", title:"มีข้อมูลใหม่อยู่ที่เดิมแล้ว",
+          html:`<div style="font-size:13.5px">หลังจากลบ มีการสร้างข้อมูลใหม่ด้วยรหัสเดียวกัน<br/>ถ้ากู้คืน ข้อมูลใหม่นั้นจะถูก<b>เขียนทับ</b>ด้วยข้อมูลเดิม</div>`,
+          showCancelButton:true, confirmButtonText:"เขียนทับและกู้คืน", cancelButtonText:"ยกเลิก", confirmButtonColor:"#B45309" });
+        if(!c.isConfirmed){ setBusy(""); return; }
+        res = await window.api("restoreDeleted",{ id:b.id, overwrite:true, by:{id:user.id,name:user.name,role:user.role} });
+      }
+      // โหลดข้อมูลหลักใหม่ให้ทุกหน้าเห็นรายการที่กู้คืน · แคชที่โหลดตอนเปิดหน้าให้โหลดใหม่เอง
+      try{ await window.__DATA.bootstrap(); }catch(e){}
+      window.__DATA.siteStock = null; window.__DATA.generalRecords = null;
+      if(!(window.__ASSETSYNC && window.__ASSETSYNC.live)){ window.__DATA.assetRegistry = null; window.__DATA.deliveryOrders = null; }
+      window.dispatchEvent(new Event("rms-user-updated"));
+      loadBackups();
+      Swal.fire({icon:"success",title:"กู้คืนข้อมูลแล้ว",text:`${b.entityLabel||"ข้อมูล"} · ${b.targetName||b.targetKey||""}`,timer:1800,showConfirmButton:false,toast:true,position:"top-end"});
+    }catch(err){
+      Swal.fire({icon:"error",title:"กู้คืนไม่สำเร็จ",text:err.message});
+    }finally{ setBusy(""); }
+  };
+
   React.useEffect(()=>{ window.__DELREQ.markSeen(user); },[user && user.id]);
   // คำขอเก่า (ไม่มีสำเนารายละเอียด) ของทะเบียนทรัพย์สิน / ใบส่งของ — โหลดข้อมูลสองชุดนี้มาแสดงรายละเอียดแทน
   const [,setSnapTick] = React.useState(0);
@@ -3829,7 +3995,7 @@ function DeleteApprovals({user}){
               <div style="color:#64748B;font-size:13px;margin-top:4px">ผู้ขอ: ${escReq(r.requesterName||"-")} (${escReq(r.requesterRole||"-")})</div>
               <div style="color:#64748B;font-size:13px">เหตุผล: ${escReq(r.reason||"-")}</div>
               ${changeHtml}
-              <div style="color:${isEdit?"#1D4ED8":"#B91C1C"};font-size:13px;margin-top:8px">${isEdit?"เมื่ออนุมัติ ข้อมูลจะถูกแก้ตามรายการด้านบนทันที":"เมื่ออนุมัติ ข้อมูลจะถูกลบทันทีและกู้คืนไม่ได้"}</div>
+              <div style="color:${isEdit?"#1D4ED8":"#B91C1C"};font-size:13px;margin-top:8px">${isEdit?"เมื่ออนุมัติ ข้อมูลจะถูกแก้ตามรายการด้านบนทันที":"เมื่ออนุมัติ ข้อมูลจะถูกลบทันที (กู้คืนได้ที่แท็บ กู้คืนข้อมูล)"}</div>
             </div>`,
       icon:"warning", showCancelButton:true,
       input:"text", inputLabel:"หมายเหตุ (ถ้ามี)", inputPlaceholder:"เช่น ตรวจสอบแล้วถูกต้อง",
@@ -3840,7 +4006,7 @@ function DeleteApprovals({user}){
     // อนุมัติลบ = ลบจริงทันที จึงต้องยืนยันรหัสผ่านเหมือนตอน Admin กดลบเองที่หน้าอื่น (การแก้ไขย้อนกลับได้ ไม่ต้องยืนยันซ้ำ)
     if(!isEdit){
       const ok = await window.confirmWithPassword(user, {
-        html: `ยืนยันการอนุมัติลบ<b> ${escReq(r.entityLabel||"ข้อมูล")} · ${escReq(r.targetName||"-")}</b><div style="margin-top:4px">ข้อมูลจะถูกลบทันทีและกู้คืนไม่ได้</div>`,
+        html: `ยืนยันการอนุมัติลบ<b> ${escReq(r.entityLabel||"ข้อมูล")} · ${escReq(r.targetName||"-")}</b><div style="margin-top:4px">ข้อมูลจะถูกลบทันที · กู้คืนได้ที่แท็บ กู้คืนข้อมูล</div>`,
         confirmText: "ยืนยันอนุมัติและลบ",
       });
       if(!ok) return;
@@ -3886,7 +4052,10 @@ function DeleteApprovals({user}){
     {key:"approved", label:"อนุมัติแล้ว", n:counts.approved},
     {key:"rejected", label:"ไม่อนุมัติ",  n:counts.rejected},
     {key:"all",      label:"ทั้งหมด",     n:mine.length},
+    ...(isAdmin ? [{key:"restore", label:"กู้คืนข้อมูล", n:(backups||[]).filter(b=>!b.restored).length}] : []),
   ];
+  const VIA = { admin:"Admin ลบเอง", approved:"อนุมัติคำขอลบ" };
+  const bkRows = (backups||[]).filter(b => !kw || [b.entityLabel,b.targetName,b.targetKey,b.byName,b.requesterName,b.reason,b.project].some(v=>String(v||"").toLowerCase().includes(kw)));
 
   return (
     <>
@@ -3927,6 +4096,37 @@ function DeleteApprovals({user}){
           <div className="search-input"><i className="fa-solid fa-magnifying-glass"></i><input value={q} onChange={e=>setQ(e.target.value)} placeholder="ค้นหา ชนิดข้อมูล / ชื่อรายการ / ผู้ขอ / เหตุผล..." /></div>
         </div>
 
+        {tab==="restore" ? (
+        <div className="card-body" style={{display:"grid",gap:10}}>
+          <div className="hint" style={{margin:0}}><i className="fa-solid fa-circle-info" style={{marginRight:5}}></i>ข้อมูลที่ถูกลบตั้งแต่เปิดใช้ระบบกู้คืน จะมีสำเนาเก็บไว้ที่นี่ · กดกู้คืนแล้วข้อมูลกลับไปอยู่ที่เดิมตามสภาพตอนถูกลบ · รายการที่ลบก่อนหน้านี้ไม่มีสำเนา จึงกู้คืนไม่ได้</div>
+          {backups===null && <div style={{display:"flex",alignItems:"center",gap:8,color:"var(--muted)",padding:16}}><div className="spinner"></div>กำลังโหลด...</div>}
+          {backups && bkRows.length===0 && <div className="empty"><i className="fa-solid fa-trash-can-arrow-up"></i><div className="t">ยังไม่มีข้อมูลที่ถูกลบ</div></div>}
+          {bkRows.map(b=>(
+            <div key={b.id} style={{border:"1px solid var(--line)",borderLeft:`4px solid ${b.restored?"#10B981":"#94A3B8"}`,borderRadius:10,padding:"11px 14px",background:"#fff",display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",opacity:b.restored?.75:1}}>
+              <div style={{flex:1,minWidth:240}}>
+                <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+                  {b.restored
+                    ? <span className="badge" style={{background:"#D1FAE5",color:"#047857"}}><i className="fa-solid fa-rotate-left" style={{marginRight:5}}></i>กู้คืนแล้ว</span>
+                    : <span className="badge" style={{background:"#F1F5F9",color:"#475569"}}><i className="fa-solid fa-trash" style={{marginRight:5}}></i>ถูกลบ</span>}
+                  <span style={{fontWeight:600}}>{b.entityLabel||"ข้อมูล"}</span>
+                  {(b.targetName||b.targetKey) && <span>· {b.targetName||b.targetKey}</span>}
+                  {b.project && <span className="badge" style={{background:"#EFF6FF",color:"#1E40AF"}}>{window.projectShort(b.project)}</span>}
+                </div>
+                <div style={{fontSize:12.5,color:"var(--muted)",marginTop:4}}>
+                  <i className="fa-regular fa-clock" style={{marginRight:5}}></i>ลบเมื่อ {window.__DATA.fmtDateTime(b.deletedAt)} · {VIA[b.via]||b.via||"-"} โดย {b.byName||"-"}
+                  {b.requesterName ? ` · ผู้ขอ ${b.requesterName}` : ""}{b.reason ? ` · เหตุผล: ${b.reason}` : ""}
+                </div>
+                {b.restored && <div style={{fontSize:12.5,color:"#047857",marginTop:3}}><i className="fa-solid fa-rotate-left" style={{marginRight:5}}></i>กู้คืนเมื่อ {window.__DATA.fmtDateTime(b.restoredAt)} โดย {b.restoredByName||"-"}</div>}
+              </div>
+              {!b.restored && (
+                <button className="btn btn-sm btn-primary" style={{background:"#047857",borderColor:"#047857"}} disabled={busy==="bk:"+b.id} onClick={()=>restore(b)}>
+                  {busy==="bk:"+b.id ? <><div className="spinner" style={{width:13,height:13,borderWidth:2}}></div> กำลังกู้คืน...</> : <><i className="fa-solid fa-rotate-left"></i> กู้คืน</>}
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+        ) : (
         <div className="card-body" style={{display:"grid",gap:12}}>
           {rows.length===0 && (
             <div className="empty">
@@ -4007,12 +4207,22 @@ function DeleteApprovals({user}){
                         {r.decideNote ? ` · ${r.decideNote}` : ""}
                       </div>
                     )}
+                    {r.restoredAt && (
+                      <div style={{fontSize:12.5,color:"#047857",marginTop:4}}>
+                        <i className="fa-solid fa-rotate-left" style={{marginRight:5}}></i>กู้คืนข้อมูลแล้วโดย {r.restoredByName||"-"} · {window.__DATA.fmtDateTime(r.restoredAt)}
+                      </div>
+                    )}
                     {r.status==="pending" && r.lastError && (
                       <div style={{fontSize:12.5,color:"#B91C1C",marginTop:6}}>
                         <i className="fa-solid fa-triangle-exclamation" style={{marginRight:5}}></i>ลบไม่สำเร็จครั้งล่าสุด: {r.lastError}
                       </div>
                     )}
                   </div>
+                  {isAdmin && !isEdit && r.status==="approved" && r.backupId && backupById[r.backupId] && !backupById[r.backupId].restored && (
+                    <button className="btn btn-sm btn-ghost" style={{color:"#047857",borderColor:"#A7F3D0"}} disabled={busy==="bk:"+r.backupId} onClick={()=>restore(backupById[r.backupId])}>
+                      <i className="fa-solid fa-rotate-left"></i> กู้คืน
+                    </button>
+                  )}
                   {isAdmin && r.status==="pending" && (
                     <div style={{display:"flex",gap:8,alignItems:"center"}}>
                       <button className="btn btn-sm btn-ghost" disabled={busy===r.id} onClick={()=>reject(r)}>
@@ -4030,6 +4240,7 @@ function DeleteApprovals({user}){
             );
           })}
         </div>
+        )}
       </div>
     </>
   );
@@ -8217,7 +8428,7 @@ function MachineDetail({m,user,onClose,onEdit,onDelete,onTransfer,onPatchMachine
       entityLabel:"ประวัติการย้ายเครื่องจักร",
       targetName:`${m.name||""} (${m.code||""})`, project:m.project||"",
       targetInfo:`${t.from||"ไม่ระบุ"} → ${t.to||""} · ${window.__DATA.fmtDate(t.when)}`,
-      warnHtml:"ลบแล้วกู้คืนไม่ได้ และไม่กระทบโครงการปัจจุบันของเครื่องจักร",
+      warnHtml:"ไม่กระทบโครงการปัจจุบันของเครื่องจักร · กู้คืนได้ที่เมนู การแจ้งเตือน → กู้คืนข้อมูล",
     });
     if(!res) return;
     // อัปเดตหน้าจอด้วยประวัติชุดที่ backend ลบให้จริง (localOnly = ไม่เขียนซ้ำลงฐานข้อมูล)
@@ -11395,7 +11606,7 @@ function DeliveryOrders({user}){
       user, action:"deleteDeliveryOrder", payload:{key:doc.key},
       entityLabel:"ใบส่งของ (DO)", targetName:doc.docNo||doc.key, project:doc.toProject||"",
       targetInfo:[doc.toProject && ("ปลายทาง: "+doc.toProject), doc.by && ("ผู้ทำรายการ: "+doc.by)].filter(Boolean).join(" · "),
-      warnHtml:"ประวัติการย้ายของทรัพย์สินจะยังอยู่ · การลบไม่สามารถกู้คืนได้",
+      warnHtml:"ประวัติการย้ายของทรัพย์สินจะยังอยู่ · กู้คืนได้ที่เมนู การแจ้งเตือน → กู้คืนข้อมูล",
     });
     if(done){ const upd = rows.filter(x=>x.key!==doc.key); window.__DATA.deliveryOrders = upd; setRows(upd); }
   };

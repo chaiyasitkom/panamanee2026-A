@@ -403,6 +403,77 @@ async function _logDelete(entry) {
     });
   } catch (e) {}
 }
+const _BACKUP_PATHS = {
+  deleteProject: p => [['main', '/projects/' + p.id]],
+  deleteUser: p => [['main', '/users/' + p.id]],
+  deleteCategory: p => [['main', '/categories/' + p.id]],
+  deleteMachine: p => [['main', '/machines/' + p.id]],
+  deleteRepair: p => [['main', '/repairs/' + p.id]],
+  deleteWithdrawal: p => [['main', '/withdrawals/' + p.key]],
+  deleteAssetRegistry: p => [['asset', '/assets/' + p.key]],
+  deleteDeliveryOrder: p => [['asset', '/deliveryOrders/' + p.key]],
+  deleteStockItem: p => [['main', '/stockItems/' + p.key]],
+  deleteGeneralRecord: p => [['main', '/generalRecords/' + p.key]]
+};
+const _dbOf = w => w === 'asset' ? _assetDb : _db;
+async function _execDeleteWithBackup(action, payload, meta) {
+  const op = _DELETE_OPS[action];
+  const items = [];
+  try {
+    if (action === 'deleteTransferEntry') {
+      const raw = (await _db.ref('/machines/' + payload.machineId + '/transferHistory').get()).val();
+      const arr = Array.isArray(raw) ? raw : Object.values(raw || {});
+      let idx = typeof payload.index === 'number' && arr[payload.index] && String(arr[payload.index].when || '') === String(payload.when || '') ? payload.index : -1;
+      if (idx < 0) idx = arr.findIndex(t => t && String(t.when || '') === String(payload.when || '') && String(t.to || '') === String(payload.to || ''));
+      if (idx >= 0) items.push({
+        type: 'transfer',
+        db: 'main',
+        path: '/machines/' + payload.machineId + '/transferHistory',
+        value: arr[idx]
+      });
+    } else {
+      for (const [w, path] of _BACKUP_PATHS[action] ? _BACKUP_PATHS[action](payload) : []) {
+        const v = (await _dbOf(w).ref(path).get()).val();
+        if (v != null) items.push({
+          db: w,
+          path,
+          value: v
+        });
+      }
+    }
+  } catch (e) {}
+  const result = await op.exec(payload);
+  let backupId = '';
+  if (items.length) {
+    try {
+      const ref = _db.ref('/deleteBackups').push();
+      backupId = ref.key;
+      await ref.set(JSON.parse(JSON.stringify({
+        id: backupId,
+        action,
+        entityLabel: meta && meta.entityLabel || op.label,
+        targetKey: meta && meta.targetKey || '',
+        targetName: meta && meta.targetName || '',
+        project: meta && meta.project || '',
+        items,
+        deletedAt: new Date().toISOString(),
+        via: meta && meta.via || '',
+        byId: meta && meta.byId || '',
+        byName: meta && meta.byName || '',
+        requestId: meta && meta.requestId || '',
+        requesterName: meta && meta.requesterName || '',
+        reason: meta && meta.reason || '',
+        restored: false
+      })));
+    } catch (e) {
+      backupId = '';
+    }
+  }
+  return {
+    result,
+    backupId
+  };
+}
 async function _applyUpdates(db, updates) {
   const keys = Object.keys(updates);
   for (let i = 0; i < keys.length; i += 400) {
@@ -691,8 +762,19 @@ async function api(action, payload = {}) {
         if (role !== 'Admin') {
           throw new Error('เฉพาะผู้ดูแลระบบ (Admin) เท่านั้นที่ลบข้อมูลได้ · กรุณาส่งคำขออนุมัติลบ');
         }
-        const result = await _DELETE_OPS[action].exec(payload);
         const targetKey = _delTargetKey(action, payload);
+        const {
+          result,
+          backupId
+        } = await _execDeleteWithBackup(action, payload, {
+          via: 'admin',
+          entityLabel: _DELETE_OPS[action].label,
+          targetKey,
+          targetName: payload.targetName || '',
+          project: payload.project || '',
+          byId: by.id || '',
+          byName: by.name || ''
+        });
         await _logDelete({
           action,
           via: 'admin',
@@ -701,7 +783,8 @@ async function api(action, payload = {}) {
           targetName: payload.targetName || '',
           byId: by.id || '',
           byName: by.name || '',
-          byRole: role
+          byRole: role,
+          backupId: backupId || ''
         });
         try {
           const all = (await _db.ref('/deleteRequests').get()).val() || {};
@@ -810,12 +893,28 @@ async function api(action, payload = {}) {
         const op = isEdit ? _CHANGE_OPS[rec.action] : _DELETE_OPS[rec.action];
         if (!op) throw new Error(isEdit ? 'ไม่รองรับการแก้ไขข้อมูลประเภทนี้' : 'ไม่รองรับการลบข้อมูลประเภทนี้');
         let result = null;
+        let backupId = '';
         try {
           result = isEdit ? await api(rec.action, {
             ...(rec.payload || {}),
             by: by.name || 'ผู้ดูแลระบบ',
             note: 'อนุมัติคำขอแก้ไขของ ' + (rec.requesterName || 'ผู้แจ้ง')
-          }) : await op.exec(rec.payload || {});
+          }) : await (async () => {
+            const r = await _execDeleteWithBackup(rec.action, rec.payload || {}, {
+              via: 'approved',
+              requestId: rec.id,
+              entityLabel: rec.entityLabel,
+              targetKey: rec.targetKey,
+              targetName: rec.targetName,
+              project: rec.project,
+              byId: by.id || '',
+              byName: by.name || '',
+              requesterName: rec.requesterName,
+              reason: rec.reason
+            });
+            backupId = r.backupId;
+            return r.result;
+          })();
         } catch (e) {
           await ref.update({
             lastError: String(e && e.message || e)
@@ -828,7 +927,10 @@ async function api(action, payload = {}) {
           decidedById: by.id || '',
           decidedByName: by.name || '',
           decideNote: String(note || ''),
-          lastError: null
+          lastError: null,
+          ...(backupId ? {
+            backupId
+          } : {})
         };
         await ref.update(patch);
         if (!isEdit) await _logDelete({
@@ -843,12 +945,102 @@ async function api(action, payload = {}) {
           byRole: 'Admin',
           requesterId: rec.requesterId,
           requesterName: rec.requesterName,
-          reason: rec.reason
+          reason: rec.reason,
+          backupId: backupId || ''
         });
         return {
           ...rec,
           ...patch,
           result
+        };
+      }
+    case 'listDeleteBackups':
+      {
+        const all = Object.values((await _db.ref('/deleteBackups').get()).val() || {}).filter(Boolean);
+        return all.map(b => {
+          const {
+            items,
+            ...rest
+          } = b;
+          return {
+            ...rest,
+            itemCount: (Array.isArray(items) ? items : Object.values(items || {})).length
+          };
+        }).sort((a, b) => String(b.deletedAt || '').localeCompare(String(a.deletedAt || '')));
+      }
+    case 'restoreDeleted':
+      {
+        const {
+          id,
+          overwrite
+        } = payload;
+        const by = payload.by || {};
+        if (String(by.role || '') !== 'Admin') throw new Error('เฉพาะผู้ดูแลระบบ (Admin) เท่านั้นที่กู้คืนข้อมูลได้');
+        const ref = _db.ref('/deleteBackups/' + id);
+        const b = (await ref.get()).val();
+        if (!b) throw new Error('ไม่พบข้อมูลสำรองนี้');
+        if (b.restored) throw new Error('รายการนี้ถูกกู้คืนไปแล้ว');
+        const items = (Array.isArray(b.items) ? b.items : Object.values(b.items || {})).filter(Boolean);
+        if (!items.length) throw new Error('ไม่มีข้อมูลสำรองให้กู้คืน');
+        const conflicts = [];
+        for (const it of items) {
+          if (it.type === 'transfer') {
+            const mPath = String(it.path).replace(/\/transferHistory$/, '');
+            if (!(await _db.ref(mPath).get()).exists()) throw new Error('เครื่องจักรของประวัติการย้ายนี้ถูกลบไปแล้ว — กู้คืนเครื่องจักรก่อน แล้วค่อยกู้คืนประวัติการย้าย');
+            continue;
+          }
+          if ((await _dbOf(it.db).ref(it.path).get()).exists()) conflicts.push(it.path);
+        }
+        if (conflicts.length && !overwrite) return {
+          conflict: true,
+          paths: conflicts
+        };
+        for (const it of items) {
+          if (it.type === 'transfer') {
+            const r2 = _db.ref(it.path);
+            const raw = (await r2.get()).val();
+            const arr = Array.isArray(raw) ? raw.slice() : Object.values(raw || {});
+            const e = it.value || {};
+            const dup = arr.some(t => t && String(t.when || '') === String(e.when || '') && String(t.to || '') === String(e.to || '') && String(t.from || '') === String(e.from || ''));
+            if (!dup) {
+              arr.push(e);
+              arr.sort((x, y) => new Date(x && x.when || 0) - new Date(y && y.when || 0));
+              await r2.set(arr);
+            }
+          } else {
+            await _dbOf(it.db).ref(it.path).set(it.value);
+          }
+        }
+        const when = new Date().toISOString();
+        await ref.update({
+          restored: true,
+          restoredAt: when,
+          restoredById: by.id || '',
+          restoredByName: by.name || ''
+        });
+        if (b.requestId) {
+          try {
+            await _db.ref('/deleteRequests/' + b.requestId).update({
+              restoredAt: when,
+              restoredByName: by.name || ''
+            });
+          } catch (e) {}
+        }
+        await _logDelete({
+          action: b.action,
+          via: 'restored',
+          backupId: id,
+          requestId: b.requestId || '',
+          entityLabel: b.entityLabel,
+          targetKey: b.targetKey,
+          targetName: b.targetName,
+          byId: by.id || '',
+          byName: by.name || '',
+          byRole: 'Admin'
+        });
+        return {
+          restored: true,
+          action: b.action
         };
       }
     case 'rejectDelete':
@@ -2633,6 +2825,7 @@ const ACT_LABELS = {
   uploadGeneralFile: "อัปโหลดรูป/ไฟล์ข้อมูลทั่วไป",
   deleteGeneralRecord: "ลบข้อมูลทั่วไป",
   requestDelete: "ส่งคำขออนุมัติลบ",
+  restoreDeleted: "กู้คืนข้อมูลที่ถูกลบ",
   requestChange: "ส่งคำขออนุมัติแก้ไข",
   approveDelete: "อนุมัติคำขอ",
   rejectDelete: "ไม่อนุมัติคำขอ"
@@ -2730,7 +2923,7 @@ window.api = async function (action, payload = {}) {
   return res;
 };
 
-/* ---- block 2 (ต้นฉบับบรรทัด 2370) ---- */
+/* ---- block 2 (ต้นฉบับบรรทัด 2497) ---- */
 const STATUSES = [{
   key: "new",
   label: "ใหม่",
@@ -3622,7 +3815,7 @@ window.extractKeywords = function (text) {
   return found.concat(out);
 };
 
-/* ---- block 3 (ต้นฉบับบรรทัด 2856) ---- */
+/* ---- block 3 (ต้นฉบับบรรทัด 2983) ---- */
 const DELREQ_SEEN_KEY = "rms_delreq_seen";
 window.__DELREQ = {
   list: [],
@@ -3777,7 +3970,7 @@ window.__DELREQ = {
   }
 };
 
-/* ---- block 4 (ต้นฉบับบรรทัด 2986) ---- */
+/* ---- block 4 (ต้นฉบับบรรทัด 3113) ---- */
 const JOBALERT_ROLES = ["Admin", "Technician"];
 const JOBALERT_HOURS = [8, 11, 13, 17];
 const JOBALERT_SEEN = "rms_jobalert_seen";
@@ -3959,10 +4152,10 @@ window.__JOBALERT = {
   }
 };
 
-/* ---- block 5 (ต้นฉบับบรรทัด 3131) ---- */
+/* ---- block 5 (ต้นฉบับบรรทัด 3258) ---- */
 
 
-/* ---- block 6 (ต้นฉบับบรรทัด 3134) ---- */
+/* ---- block 6 (ต้นฉบับบรรทัด 3261) ---- */
 const FCM_VAPID_KEY = "";
 const FCM_ON_KEY = "rms_fcm_on";
 window.__FCM = {
@@ -4140,7 +4333,7 @@ window.__FCM = {
   }
 };
 
-/* ---- block 7 (ต้นฉบับบรรทัด 3261) ---- */
+/* ---- block 7 (ต้นฉบับบรรทัด 3388) ---- */
 window.NOTIFY_ROLES = ["Admin", "Technician"];
 window.askNotifyPermission = function (user) {
   try {
@@ -4903,7 +5096,7 @@ window.deleteWithApproval = async function (opts) {
   if (user.role === "Admin") {
     const r = await Swal.fire({
       title: `ลบ${label}?`,
-      html: confirmHtml || `${nameLine}${infoLine}<div style="color:#64748B;font-size:13px;margin-top:6px">${warnHtml || "การลบไม่สามารถกู้คืนได้"}</div>`,
+      html: confirmHtml || `${nameLine}${infoLine}<div style="color:#64748B;font-size:13px;margin-top:6px">${warnHtml || "กู้คืนได้ภายหลังที่เมนู การแจ้งเตือน → กู้คืนข้อมูล"}</div>`,
       icon: "warning",
       showCancelButton: true,
       confirmButtonText: "ใช่, ลบเลย",
@@ -4912,7 +5105,7 @@ window.deleteWithApproval = async function (opts) {
     });
     if (!r.isConfirmed) return false;
     const ok = await window.confirmWithPassword(user, {
-      html: `ยืนยันการลบ<b> ${label}${targetName ? " · " + targetName : ""}</b><div style="margin-top:4px">การลบไม่สามารถกู้คืนได้</div>`
+      html: `ยืนยันการลบ<b> ${label}${targetName ? " · " + targetName : ""}</b><div style="margin-top:4px">กู้คืนได้ภายหลังที่เมนู การแจ้งเตือน → กู้คืนข้อมูล</div>`
     });
     if (!ok) return false;
     try {
@@ -5001,7 +5194,7 @@ window.deleteWithApproval = async function (opts) {
   return false;
 };
 
-/* ---- block 8 (ต้นฉบับบรรทัด 3774) ---- */
+/* ---- block 8 (ต้นฉบับบรรทัด 3901) ---- */
 const DELREQ_STATUS = {
   pending: {
     label: "รออนุมัติ",
@@ -5033,6 +5226,92 @@ function DeleteApprovals({
   const [busy, setBusy] = React.useState("");
   const [q, setQ] = React.useState("");
   const isAdmin = user.role === "Admin";
+  const [backups, setBackups] = React.useState(null);
+  const loadBackups = React.useCallback(() => {
+    if (!isAdmin) return;
+    window.api("listDeleteBackups").then(setBackups).catch(() => setBackups([]));
+  }, [isAdmin]);
+  React.useEffect(() => {
+    loadBackups();
+  }, [loadBackups, mine.filter(r => r.status === "approved").length]);
+  const backupById = React.useMemo(() => Object.fromEntries((backups || []).map(b => [b.id, b])), [backups]);
+  const restore = async b => {
+    const r = await Swal.fire({
+      title: "กู้คืนข้อมูลนี้?",
+      icon: "question",
+      html: `<div style="text-align:left;font-size:14px"><b>${escReq(b.entityLabel || "ข้อมูล")}</b> · ${escReq(b.targetName || b.targetKey || "-")}
+        <div style="color:#64748B;font-size:13px;margin-top:4px">ลบเมื่อ ${escReq(window.__DATA.fmtDateTime(b.deletedAt))} โดย ${escReq(b.byName || "-")}</div>
+        <div style="font-size:13px;margin-top:8px">ข้อมูลจะกลับไปอยู่ที่เดิมตามสภาพ ณ ตอนที่ถูกลบ</div></div>`,
+      showCancelButton: true,
+      confirmButtonText: "กู้คืน",
+      cancelButtonText: "ยกเลิก",
+      confirmButtonColor: "#047857"
+    });
+    if (!r.isConfirmed) return;
+    setBusy("bk:" + b.id);
+    try {
+      let res = await window.api("restoreDeleted", {
+        id: b.id,
+        by: {
+          id: user.id,
+          name: user.name,
+          role: user.role
+        }
+      });
+      if (res && res.conflict) {
+        const c = await Swal.fire({
+          icon: "warning",
+          title: "มีข้อมูลใหม่อยู่ที่เดิมแล้ว",
+          html: `<div style="font-size:13.5px">หลังจากลบ มีการสร้างข้อมูลใหม่ด้วยรหัสเดียวกัน<br/>ถ้ากู้คืน ข้อมูลใหม่นั้นจะถูก<b>เขียนทับ</b>ด้วยข้อมูลเดิม</div>`,
+          showCancelButton: true,
+          confirmButtonText: "เขียนทับและกู้คืน",
+          cancelButtonText: "ยกเลิก",
+          confirmButtonColor: "#B45309"
+        });
+        if (!c.isConfirmed) {
+          setBusy("");
+          return;
+        }
+        res = await window.api("restoreDeleted", {
+          id: b.id,
+          overwrite: true,
+          by: {
+            id: user.id,
+            name: user.name,
+            role: user.role
+          }
+        });
+      }
+      try {
+        await window.__DATA.bootstrap();
+      } catch (e) {}
+      window.__DATA.siteStock = null;
+      window.__DATA.generalRecords = null;
+      if (!(window.__ASSETSYNC && window.__ASSETSYNC.live)) {
+        window.__DATA.assetRegistry = null;
+        window.__DATA.deliveryOrders = null;
+      }
+      window.dispatchEvent(new Event("rms-user-updated"));
+      loadBackups();
+      Swal.fire({
+        icon: "success",
+        title: "กู้คืนข้อมูลแล้ว",
+        text: `${b.entityLabel || "ข้อมูล"} · ${b.targetName || b.targetKey || ""}`,
+        timer: 1800,
+        showConfirmButton: false,
+        toast: true,
+        position: "top-end"
+      });
+    } catch (err) {
+      Swal.fire({
+        icon: "error",
+        title: "กู้คืนไม่สำเร็จ",
+        text: err.message
+      });
+    } finally {
+      setBusy("");
+    }
+  };
   React.useEffect(() => {
     window.__DELREQ.markSeen(user);
   }, [user && user.id]);
@@ -5066,7 +5345,7 @@ function DeleteApprovals({
               <div style="color:#64748B;font-size:13px;margin-top:4px">ผู้ขอ: ${escReq(r.requesterName || "-")} (${escReq(r.requesterRole || "-")})</div>
               <div style="color:#64748B;font-size:13px">เหตุผล: ${escReq(r.reason || "-")}</div>
               ${changeHtml}
-              <div style="color:${isEdit ? "#1D4ED8" : "#B91C1C"};font-size:13px;margin-top:8px">${isEdit ? "เมื่ออนุมัติ ข้อมูลจะถูกแก้ตามรายการด้านบนทันที" : "เมื่ออนุมัติ ข้อมูลจะถูกลบทันทีและกู้คืนไม่ได้"}</div>
+              <div style="color:${isEdit ? "#1D4ED8" : "#B91C1C"};font-size:13px;margin-top:8px">${isEdit ? "เมื่ออนุมัติ ข้อมูลจะถูกแก้ตามรายการด้านบนทันที" : "เมื่ออนุมัติ ข้อมูลจะถูกลบทันที (กู้คืนได้ที่แท็บ กู้คืนข้อมูล)"}</div>
             </div>`,
       icon: "warning",
       showCancelButton: true,
@@ -5080,7 +5359,7 @@ function DeleteApprovals({
     if (!res.isConfirmed) return;
     if (!isEdit) {
       const ok = await window.confirmWithPassword(user, {
-        html: `ยืนยันการอนุมัติลบ<b> ${escReq(r.entityLabel || "ข้อมูล")} · ${escReq(r.targetName || "-")}</b><div style="margin-top:4px">ข้อมูลจะถูกลบทันทีและกู้คืนไม่ได้</div>`,
+        html: `ยืนยันการอนุมัติลบ<b> ${escReq(r.entityLabel || "ข้อมูล")} · ${escReq(r.targetName || "-")}</b><div style="margin-top:4px">ข้อมูลจะถูกลบทันที · กู้คืนได้ที่แท็บ กู้คืนข้อมูล</div>`,
         confirmText: "ยืนยันอนุมัติและลบ"
       });
       if (!ok) return;
@@ -5183,7 +5462,16 @@ function DeleteApprovals({
     key: "all",
     label: "ทั้งหมด",
     n: mine.length
-  }];
+  }, ...(isAdmin ? [{
+    key: "restore",
+    label: "กู้คืนข้อมูล",
+    n: (backups || []).filter(b => !b.restored).length
+  }] : [])];
+  const VIA = {
+    admin: "Admin ลบเอง",
+    approved: "อนุมัติคำขอลบ"
+  };
+  const bkRows = (backups || []).filter(b => !kw || [b.entityLabel, b.targetName, b.targetKey, b.byName, b.requesterName, b.reason, b.project].some(v => String(v || "").toLowerCase().includes(kw)));
   return React.createElement(React.Fragment, null, React.createElement("div", {
     className: "card",
     style: {
@@ -5271,7 +5559,136 @@ function DeleteApprovals({
     value: q,
     onChange: e => setQ(e.target.value),
     placeholder: "\u0E04\u0E49\u0E19\u0E2B\u0E32 \u0E0A\u0E19\u0E34\u0E14\u0E02\u0E49\u0E2D\u0E21\u0E39\u0E25 / \u0E0A\u0E37\u0E48\u0E2D\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23 / \u0E1C\u0E39\u0E49\u0E02\u0E2D / \u0E40\u0E2B\u0E15\u0E38\u0E1C\u0E25..."
-  }))), React.createElement("div", {
+  }))), tab === "restore" ? React.createElement("div", {
+    className: "card-body",
+    style: {
+      display: "grid",
+      gap: 10
+    }
+  }, React.createElement("div", {
+    className: "hint",
+    style: {
+      margin: 0
+    }
+  }, React.createElement("i", {
+    className: "fa-solid fa-circle-info",
+    style: {
+      marginRight: 5
+    }
+  }), "\u0E02\u0E49\u0E2D\u0E21\u0E39\u0E25\u0E17\u0E35\u0E48\u0E16\u0E39\u0E01\u0E25\u0E1A\u0E15\u0E31\u0E49\u0E07\u0E41\u0E15\u0E48\u0E40\u0E1B\u0E34\u0E14\u0E43\u0E0A\u0E49\u0E23\u0E30\u0E1A\u0E1A\u0E01\u0E39\u0E49\u0E04\u0E37\u0E19 \u0E08\u0E30\u0E21\u0E35\u0E2A\u0E33\u0E40\u0E19\u0E32\u0E40\u0E01\u0E47\u0E1A\u0E44\u0E27\u0E49\u0E17\u0E35\u0E48\u0E19\u0E35\u0E48 \xB7 \u0E01\u0E14\u0E01\u0E39\u0E49\u0E04\u0E37\u0E19\u0E41\u0E25\u0E49\u0E27\u0E02\u0E49\u0E2D\u0E21\u0E39\u0E25\u0E01\u0E25\u0E31\u0E1A\u0E44\u0E1B\u0E2D\u0E22\u0E39\u0E48\u0E17\u0E35\u0E48\u0E40\u0E14\u0E34\u0E21\u0E15\u0E32\u0E21\u0E2A\u0E20\u0E32\u0E1E\u0E15\u0E2D\u0E19\u0E16\u0E39\u0E01\u0E25\u0E1A \xB7 \u0E23\u0E32\u0E22\u0E01\u0E32\u0E23\u0E17\u0E35\u0E48\u0E25\u0E1A\u0E01\u0E48\u0E2D\u0E19\u0E2B\u0E19\u0E49\u0E32\u0E19\u0E35\u0E49\u0E44\u0E21\u0E48\u0E21\u0E35\u0E2A\u0E33\u0E40\u0E19\u0E32 \u0E08\u0E36\u0E07\u0E01\u0E39\u0E49\u0E04\u0E37\u0E19\u0E44\u0E21\u0E48\u0E44\u0E14\u0E49"), backups === null && React.createElement("div", {
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 8,
+      color: "var(--muted)",
+      padding: 16
+    }
+  }, React.createElement("div", {
+    className: "spinner"
+  }), "\u0E01\u0E33\u0E25\u0E31\u0E07\u0E42\u0E2B\u0E25\u0E14..."), backups && bkRows.length === 0 && React.createElement("div", {
+    className: "empty"
+  }, React.createElement("i", {
+    className: "fa-solid fa-trash-can-arrow-up"
+  }), React.createElement("div", {
+    className: "t"
+  }, "\u0E22\u0E31\u0E07\u0E44\u0E21\u0E48\u0E21\u0E35\u0E02\u0E49\u0E2D\u0E21\u0E39\u0E25\u0E17\u0E35\u0E48\u0E16\u0E39\u0E01\u0E25\u0E1A")), bkRows.map(b => React.createElement("div", {
+    key: b.id,
+    style: {
+      border: "1px solid var(--line)",
+      borderLeft: `4px solid ${b.restored ? "#10B981" : "#94A3B8"}`,
+      borderRadius: 10,
+      padding: "11px 14px",
+      background: "#fff",
+      display: "flex",
+      gap: 10,
+      alignItems: "center",
+      flexWrap: "wrap",
+      opacity: b.restored ? .75 : 1
+    }
+  }, React.createElement("div", {
+    style: {
+      flex: 1,
+      minWidth: 240
+    }
+  }, React.createElement("div", {
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 8,
+      flexWrap: "wrap"
+    }
+  }, b.restored ? React.createElement("span", {
+    className: "badge",
+    style: {
+      background: "#D1FAE5",
+      color: "#047857"
+    }
+  }, React.createElement("i", {
+    className: "fa-solid fa-rotate-left",
+    style: {
+      marginRight: 5
+    }
+  }), "\u0E01\u0E39\u0E49\u0E04\u0E37\u0E19\u0E41\u0E25\u0E49\u0E27") : React.createElement("span", {
+    className: "badge",
+    style: {
+      background: "#F1F5F9",
+      color: "#475569"
+    }
+  }, React.createElement("i", {
+    className: "fa-solid fa-trash",
+    style: {
+      marginRight: 5
+    }
+  }), "\u0E16\u0E39\u0E01\u0E25\u0E1A"), React.createElement("span", {
+    style: {
+      fontWeight: 600
+    }
+  }, b.entityLabel || "ข้อมูล"), (b.targetName || b.targetKey) && React.createElement("span", null, "\xB7 ", b.targetName || b.targetKey), b.project && React.createElement("span", {
+    className: "badge",
+    style: {
+      background: "#EFF6FF",
+      color: "#1E40AF"
+    }
+  }, window.projectShort(b.project))), React.createElement("div", {
+    style: {
+      fontSize: 12.5,
+      color: "var(--muted)",
+      marginTop: 4
+    }
+  }, React.createElement("i", {
+    className: "fa-regular fa-clock",
+    style: {
+      marginRight: 5
+    }
+  }), "\u0E25\u0E1A\u0E40\u0E21\u0E37\u0E48\u0E2D ", window.__DATA.fmtDateTime(b.deletedAt), " \xB7 ", VIA[b.via] || b.via || "-", " \u0E42\u0E14\u0E22 ", b.byName || "-", b.requesterName ? ` · ผู้ขอ ${b.requesterName}` : "", b.reason ? ` · เหตุผล: ${b.reason}` : ""), b.restored && React.createElement("div", {
+    style: {
+      fontSize: 12.5,
+      color: "#047857",
+      marginTop: 3
+    }
+  }, React.createElement("i", {
+    className: "fa-solid fa-rotate-left",
+    style: {
+      marginRight: 5
+    }
+  }), "\u0E01\u0E39\u0E49\u0E04\u0E37\u0E19\u0E40\u0E21\u0E37\u0E48\u0E2D ", window.__DATA.fmtDateTime(b.restoredAt), " \u0E42\u0E14\u0E22 ", b.restoredByName || "-")), !b.restored && React.createElement("button", {
+    className: "btn btn-sm btn-primary",
+    style: {
+      background: "#047857",
+      borderColor: "#047857"
+    },
+    disabled: busy === "bk:" + b.id,
+    onClick: () => restore(b)
+  }, busy === "bk:" + b.id ? React.createElement(React.Fragment, null, React.createElement("div", {
+    className: "spinner",
+    style: {
+      width: 13,
+      height: 13,
+      borderWidth: 2
+    }
+  }), " \u0E01\u0E33\u0E25\u0E31\u0E07\u0E01\u0E39\u0E49\u0E04\u0E37\u0E19...") : React.createElement(React.Fragment, null, React.createElement("i", {
+    className: "fa-solid fa-rotate-left"
+  }), " \u0E01\u0E39\u0E49\u0E04\u0E37\u0E19"))))) : React.createElement("div", {
     className: "card-body",
     style: {
       display: "grid",
@@ -5525,7 +5942,18 @@ function DeleteApprovals({
         marginRight: 5,
         color: st.color
       }
-    }), st.label, "\u0E42\u0E14\u0E22 ", r.decidedByName || "-", " \xB7 ", window.__DATA.fmtDateTime(r.decidedAt), r.decideNote ? ` · ${r.decideNote}` : ""), r.status === "pending" && r.lastError && React.createElement("div", {
+    }), st.label, "\u0E42\u0E14\u0E22 ", r.decidedByName || "-", " \xB7 ", window.__DATA.fmtDateTime(r.decidedAt), r.decideNote ? ` · ${r.decideNote}` : ""), r.restoredAt && React.createElement("div", {
+      style: {
+        fontSize: 12.5,
+        color: "#047857",
+        marginTop: 4
+      }
+    }, React.createElement("i", {
+      className: "fa-solid fa-rotate-left",
+      style: {
+        marginRight: 5
+      }
+    }), "\u0E01\u0E39\u0E49\u0E04\u0E37\u0E19\u0E02\u0E49\u0E2D\u0E21\u0E39\u0E25\u0E41\u0E25\u0E49\u0E27\u0E42\u0E14\u0E22 ", r.restoredByName || "-", " \xB7 ", window.__DATA.fmtDateTime(r.restoredAt)), r.status === "pending" && r.lastError && React.createElement("div", {
       style: {
         fontSize: 12.5,
         color: "#B91C1C",
@@ -5536,7 +5964,17 @@ function DeleteApprovals({
       style: {
         marginRight: 5
       }
-    }), "\u0E25\u0E1A\u0E44\u0E21\u0E48\u0E2A\u0E33\u0E40\u0E23\u0E47\u0E08\u0E04\u0E23\u0E31\u0E49\u0E07\u0E25\u0E48\u0E32\u0E2A\u0E38\u0E14: ", r.lastError)), isAdmin && r.status === "pending" && React.createElement("div", {
+    }), "\u0E25\u0E1A\u0E44\u0E21\u0E48\u0E2A\u0E33\u0E40\u0E23\u0E47\u0E08\u0E04\u0E23\u0E31\u0E49\u0E07\u0E25\u0E48\u0E32\u0E2A\u0E38\u0E14: ", r.lastError)), isAdmin && !isEdit && r.status === "approved" && r.backupId && backupById[r.backupId] && !backupById[r.backupId].restored && React.createElement("button", {
+      className: "btn btn-sm btn-ghost",
+      style: {
+        color: "#047857",
+        borderColor: "#A7F3D0"
+      },
+      disabled: busy === "bk:" + r.backupId,
+      onClick: () => restore(backupById[r.backupId])
+    }, React.createElement("i", {
+      className: "fa-solid fa-rotate-left"
+    }), " \u0E01\u0E39\u0E49\u0E04\u0E37\u0E19"), isAdmin && r.status === "pending" && React.createElement("div", {
       style: {
         display: "flex",
         gap: 8,
@@ -5570,7 +6008,7 @@ function DeleteApprovals({
 }
 window.DeleteApprovals = DeleteApprovals;
 
-/* ---- block 9 (ต้นฉบับบรรทัด 4040) ---- */
+/* ---- block 9 (ต้นฉบับบรรทัด 4251) ---- */
 const {
   useState,
   useEffect,
@@ -5819,7 +6257,7 @@ Object.assign(window, {
   simulate
 });
 
-/* ---- block 10 (ต้นฉบับบรรทัด 4143) ---- */
+/* ---- block 10 (ต้นฉบับบรรทัด 4354) ---- */
 function InstallAppButton() {
   const [, force] = React.useReducer(x => x + 1, 0);
   const [busy, setBusy] = React.useState(false);
@@ -6047,7 +6485,7 @@ function Login({
 }
 window.Login = Login;
 
-/* ---- block 11 (ต้นฉบับบรรทัด 4326) ---- */
+/* ---- block 11 (ต้นฉบับบรรทัด 4537) ---- */
 function sigCanvasToDataUrl(src, dropWhite) {
   const w = src.width,
     h = src.height;
@@ -7251,7 +7689,7 @@ function Sidebar({
 }
 window.Sidebar = Sidebar;
 
-/* ---- block 12 (ต้นฉบับบรรทัด 4767) ---- */
+/* ---- block 12 (ต้นฉบับบรรทัด 4978) ---- */
 function Projects({
   user
 }) {
@@ -7927,7 +8365,7 @@ function ProjectForm({
 }
 window.Projects = Projects;
 
-/* ---- block 13 (ต้นฉบับบรรทัด 5040) ---- */
+/* ---- block 13 (ต้นฉบับบรรทัด 5251) ---- */
 window.parseLatLng = function (text) {
   const s = String(text || "").trim();
   if (!s) return null;
@@ -8324,7 +8762,7 @@ function JobCard({
 }
 window.JobCard = JobCard;
 
-/* ---- block 14 (ต้นฉบับบรรทัด 5286) ---- */
+/* ---- block 14 (ต้นฉบับบรรทัด 5497) ---- */
 function Dashboard({
   user,
   goTo
@@ -9962,7 +10400,7 @@ function Dashboard({
 }
 window.Dashboard = Dashboard;
 
-/* ---- block 15 (ต้นฉบับบรรทัด 5946) ---- */
+/* ---- block 15 (ต้นฉบับบรรทัด 6157) ---- */
 function Repairs({
   user
 }) {
@@ -13253,7 +13691,7 @@ window.RepairDetail = RepairDetail;
 window.EditRepairModal = EditRepairModal;
 window.AssessModal = AssessModal;
 
-/* ---- block 16 (ต้นฉบับบรรทัด 7167) ---- */
+/* ---- block 16 (ต้นฉบับบรรทัด 7378) ---- */
 function Users({
   user
 }) {
@@ -13825,7 +14263,7 @@ function UserForm({
 }
 window.Users = Users;
 
-/* ---- block 17 (ต้นฉบับบรรทัด 7351) ---- */
+/* ---- block 17 (ต้นฉบับบรรทัด 7562) ---- */
 function Categories({
   user
 }) {
@@ -14088,7 +14526,7 @@ function CatForm({
 }
 window.Categories = Categories;
 
-/* ---- block 18 (ต้นฉบับบรรทัด 7439) ---- */
+/* ---- block 18 (ต้นฉบับบรรทัด 7650) ---- */
 function gdriveThumb(url, sz = 600) {
   if (!url) return null;
   let m = url.match(/\/d\/([a-zA-Z0-9_-]+)/);
@@ -16377,7 +16815,7 @@ function MachineDetail({
       targetName: `${m.name || ""} (${m.code || ""})`,
       project: m.project || "",
       targetInfo: `${t.from || "ไม่ระบุ"} → ${t.to || ""} · ${window.__DATA.fmtDate(t.when)}`,
-      warnHtml: "ลบแล้วกู้คืนไม่ได้ และไม่กระทบโครงการปัจจุบันของเครื่องจักร"
+      warnHtml: "ไม่กระทบโครงการปัจจุบันของเครื่องจักร · กู้คืนได้ที่เมนู การแจ้งเตือน → กู้คืนข้อมูล"
     });
     if (!res) return;
     const history = res && res.transferHistory || (m.transferHistory || []).filter((_, i) => i !== idx);
@@ -17318,7 +17756,7 @@ function MachineDetail({
 }
 window.Machines = Machines;
 
-/* ---- block 19 (ต้นฉบับบรรทัด 8448) ---- */
+/* ---- block 19 (ต้นฉบับบรรทัด 8659) ---- */
 function WithdrawalLogo() {
   return React.createElement("svg", {
     className: "paper-logo",
@@ -21484,7 +21922,7 @@ function MachineTransferHistory({
   }, "\u0E44\u0E21\u0E48\u0E1E\u0E1A\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22"), React.createElement("div", null, "\u0E22\u0E31\u0E07\u0E44\u0E21\u0E48\u0E21\u0E35\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23\u0E23\u0E30\u0E2B\u0E27\u0E48\u0E32\u0E07\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23"))))))));
 }
 
-/* ---- block 20 (ต้นฉบับบรรทัด 9810) ---- */
+/* ---- block 20 (ต้นฉบับบรรทัด 10021) ---- */
 function ReporterDashboard({
   user,
   goTo
@@ -22826,7 +23264,7 @@ Object.assign(window, {
   MyRepairs
 });
 
-/* ---- block 21 (ต้นฉบับบรรทัด 10201) ---- */
+/* ---- block 21 (ต้นฉบับบรรทัด 10412) ---- */
 const ASSET_NO_NAME = "— ไม่ระบุชื่อ —";
 const fmtQtyUnits = byUnit => Object.entries(byUnit).map(([u, n]) => `${n.toLocaleString("th-TH")}${u ? " " + u : ""}`).join(" + ") || "0";
 function summarizeAssetsByName(list) {
@@ -25252,7 +25690,7 @@ function DeliveryOrders({
       targetName: doc.docNo || doc.key,
       project: doc.toProject || "",
       targetInfo: [doc.toProject && "ปลายทาง: " + doc.toProject, doc.by && "ผู้ทำรายการ: " + doc.by].filter(Boolean).join(" · "),
-      warnHtml: "ประวัติการย้ายของทรัพย์สินจะยังอยู่ · การลบไม่สามารถกู้คืนได้"
+      warnHtml: "ประวัติการย้ายของทรัพย์สินจะยังอยู่ · กู้คืนได้ที่เมนู การแจ้งเตือน → กู้คืนข้อมูล"
     });
     if (done) {
       const upd = rows.filter(x => x.key !== doc.key);
@@ -26319,7 +26757,7 @@ function DeliveryOrderEdit({
 window.AssetRegistry = AssetRegistry;
 window.DeliveryOrders = DeliveryOrders;
 
-/* ---- block 22 (ต้นฉบับบรรทัด 11781) ---- */
+/* ---- block 22 (ต้นฉบับบรรทัด 11992) ---- */
 const PIN_LEN = 6;
 const PIN_MAX_FAIL = 5;
 const PIN_GRACE_MS = 60 * 1000;
@@ -26793,7 +27231,7 @@ function PinSetupModal({
 window.PinLockScreen = PinLockScreen;
 window.PinSetupModal = PinSetupModal;
 
-/* ---- block 23 (ต้นฉบับบรรทัด 12117) ---- */
+/* ---- block 23 (ต้นฉบับบรรทัด 12328) ---- */
 function Permissions({
   user
 }) {
@@ -27413,7 +27851,7 @@ function Permissions({
 }
 window.Permissions = Permissions;
 
-/* ---- block 24 (ต้นฉบับบรรทัด 12470) ---- */
+/* ---- block 24 (ต้นฉบับบรรทัด 12681) ---- */
 function WorkspacePicker({
   user,
   onContinue,
