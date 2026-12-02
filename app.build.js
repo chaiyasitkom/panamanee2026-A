@@ -2035,6 +2035,9 @@ async function api(action, payload = {}) {
         const when = new Date().toISOString();
         const updates = {};
         const warnings = [];
+        const mcUpdates = {},
+          mcRevert = {},
+          machinesOut = {};
         if (adjustStock) {
           const [doSnap, aSnap] = await Promise.all([_assetDb.ref('/deliveryOrders/' + key).get(), _assetDb.ref('/assets').get()]);
           const old = doSnap.val() || {};
@@ -2056,25 +2059,204 @@ async function api(action, payload = {}) {
             const a = assets[k] || {};
             return String(a.assetCode || a.id || '') === String(code) && String(a.site || '') === String(site);
           });
-          newItems.forEach((ni, i) => {
-            const oi = oldItems[i] || {};
-            if ((oi.kind || ni.kind) === 'custom') return;
-            if ((oi.kind || ni.kind) === 'machine') {
-              if ((Number(ni.quantity) || 0) !== (Number(oi.quantity) || 0)) warnings.push((ni.name || oi.name || 'เครื่องจักร') + ': เครื่องจักรแก้จำนวนไม่ได้ (ย้ายทั้งคัน)');
-              return;
+          const destSub = String(patch && patch.toSubSite != null ? patch.toSubSite : old.toSubSite || '');
+          const hasOrig = newItems.some(x => x && (x._orig !== undefined || x._new));
+          const pairs = newItems.map((ni, i) => {
+            const oi = hasOrig ? typeof ni._orig === 'number' && oldItems[ni._orig] || null : oldItems[i] || null;
+            return {
+              ni,
+              oi,
+              isNew: !oi,
+              idx: i
+            };
+          });
+          if (hasOrig) {
+            const kept = new Set(newItems.map(x => x && x._orig).filter(x => typeof x === 'number'));
+            oldItems.forEach((oi, i) => {
+              if (oi && !kept.has(i)) pairs.push({
+                ni: {
+                  ...oi,
+                  quantity: 0
+                },
+                oi,
+                removed: true,
+                idx: i
+              });
+            });
+          }
+          const siteSet = {};
+          let mallCache = null;
+          const machinesDb = async () => mallCache || (mallCache = (await _db.ref('/machines').get()).val() || {});
+          const machineKey = (all, id) => all[id] ? id : Object.keys(all).find(k => all[k] && String(all[k].id) === String(id));
+          const mcSet = (mk, m, project, subSite, hist) => {
+            mcUpdates['/machines/' + mk + '/project'] = project;
+            mcUpdates['/machines/' + mk + '/subSite'] = subSite;
+            mcUpdates['/machines/' + mk + '/transferHistory'] = hist;
+            mcRevert['/machines/' + mk + '/project'] = m.project || '';
+            mcRevert['/machines/' + mk + '/subSite'] = m.subSite || '';
+            mcRevert['/machines/' + mk + '/transferHistory'] = Array.isArray(m.transferHistory) ? m.transferHistory : [];
+            machinesOut[m.id || mk] = {
+              project,
+              subSite,
+              transferHistory: hist
+            };
+          };
+          for (const p of pairs) {
+            const {
+              ni,
+              oi,
+              isNew,
+              removed
+            } = p;
+            const kind = oi && oi.kind || ni.kind || '';
+            if (kind === 'custom') continue;
+            if (kind === 'machine') {
+              const all = await machinesDb();
+              const id = oi && oi.machineId || ni.machineId || String(ni.key || '').replace(/^MC:/, '');
+              const mk = machineKey(all, id);
+              const m = mk && all[mk];
+              const label = ni.name || oi && oi.name || 'เครื่องจักร';
+              const hist = m && Array.isArray(m.transferHistory) ? m.transferHistory.slice() : [];
+              if (removed) {
+                const back = oi.from && oi.from !== 'ไม่ระบุ' ? oi.from : '';
+                if (!m) {
+                  warnings.push(label + ': ไม่พบในทะเบียนเครื่องจักร จึงย้ายกลับต้นทางให้ไม่ได้');
+                  continue;
+                }
+                if (String(m.project || '') !== destSite) {
+                  warnings.push(`${label}: ไม่ได้อยู่ที่ ${destSite || '-'} แล้ว (อยู่ที่ ${m.project || '-'}) จึงไม่ย้ายกลับ`);
+                  continue;
+                }
+                if (!back) {
+                  warnings.push(label + ': ไม่ทราบโครงการต้นทาง จึงไม่ย้ายกลับ');
+                  continue;
+                }
+                mcSet(mk, m, back, oi.fromSubSite || '', hist.concat([{
+                  from: destSite,
+                  to: back,
+                  fromSubSite: m.subSite || '',
+                  toSubSite: oi.fromSubSite || '',
+                  when,
+                  recordedAt: when,
+                  by: by || '',
+                  note: 'ถอนออกจากใบส่งของ (แก้ไข) — ย้ายกลับต้นทาง',
+                  docNo
+                }]));
+              } else if (isNew) {
+                if (!m) throw new Error(label + ': ไม่พบในทะเบียนเครื่องจักร');
+                const from = m.project || '',
+                  fromSub = m.subSite || '';
+                if (from === destSite) warnings.push(`${label}: อยู่ที่ ${destSite} อยู่แล้ว จึงไม่ได้ย้าย`);else mcSet(mk, m, destSite, destSub, hist.concat([{
+                  from: from || 'ไม่ระบุ',
+                  to: destSite,
+                  fromSubSite: fromSub,
+                  toSubSite: destSub,
+                  when,
+                  recordedAt: when,
+                  by: by || '',
+                  note: 'เพิ่มในใบส่งของ (แก้ไข)',
+                  docNo
+                }]));
+                Object.assign(ni, {
+                  key: 'MC:' + (m.id || mk),
+                  kind: 'machine',
+                  machineId: m.id || mk,
+                  assetCode: m.code || '',
+                  name: ni.name || m.name || '',
+                  brand: m.brand || '',
+                  model: m.model || '',
+                  serial: m.serial || '',
+                  quantity: 1,
+                  totalBefore: 1,
+                  partial: false,
+                  unit: ni.unit || 'เครื่อง',
+                  from,
+                  fromSubSite: fromSub
+                });
+              } else if ((Number(ni.quantity) || 0) !== (Number(oi.quantity) || 0)) {
+                warnings.push(label + ': เครื่องจักรแก้จำนวนไม่ได้ (ย้ายทั้งคัน)');
+              }
+              continue;
+            }
+            if (isNew) {
+              const sk = ni.key && assets[ni.key] ? ni.key : null;
+              const label = ni.name || ni.assetCode || 'รายการใหม่';
+              if (!sk) throw new Error(label + ': ไม่พบในทะเบียนทรัพย์สิน (อาจถูกลบหรือย้ายไปแล้ว)');
+              const a = assets[sk];
+              const total = getQty(sk);
+              const qty = Number(ni.quantity) || 0;
+              if (qty <= 0) throw new Error(label + ': จำนวนต้องมากกว่า 0');
+              if (total > 0 && qty > total) throw new Error(`สต๊อกไม่พอสำหรับ ${label} ที่ ${a.site || '-'} (มี ${total}, ต้องการ ${qty})`);
+              const from = a.site || '',
+                fromSub = a.subSite || '';
+              if (from === destSite) throw new Error(`${label} อยู่ที่ ${destSite} อยู่แล้ว`);
+              const partial = total > 0 && qty < total;
+              const entry = {
+                from,
+                to: destSite,
+                fromSubSite: fromSub,
+                toSubSite: destSub,
+                when,
+                by: by || '',
+                note: 'เพิ่มในใบส่งของ (แก้ไข)',
+                docNo,
+                qty,
+                partial,
+                adjust: true
+              };
+              if (!partial) {
+                siteSet[sk] = {
+                  site: destSite,
+                  subSite: destSub
+                };
+                pushHist(sk, entry);
+              } else {
+                curQty[sk] = total - qty;
+                pushHist(sk, {
+                  ...entry,
+                  splitOut: qty
+                });
+                const nk = _assetDb.ref('/assets').push().key;
+                newAssets[nk] = {
+                  ...a,
+                  quantity: qty,
+                  site: destSite,
+                  subSite: destSub,
+                  updatedAt: when,
+                  splitFrom: sk,
+                  transferHistory: (Array.isArray(a.transferHistory) ? a.transferHistory : []).concat([entry])
+                };
+              }
+              Object.assign(ni, {
+                key: sk,
+                assetCode: a.assetCode || a.id || '',
+                name: ni.name || a.name || '',
+                brand: a.brand || '',
+                model: a.model || '',
+                serial: a.serial || '',
+                unit: ni.unit || a.unit || '',
+                from,
+                fromSubSite: fromSub,
+                totalBefore: total,
+                partial
+              });
+              continue;
             }
             const oldQty = Number(oi.quantity) || 0;
             const newQty = Number(ni.quantity) || 0;
             const delta = newQty - oldQty;
-            if (delta === 0) return;
+            if (delta === 0) continue;
             const code = ni.assetCode || oi.assetCode || '';
             const srcSite = oi.from || ni.from || '';
-            const label = ni.name || oi.name || code || 'รายการที่ ' + (i + 1);
-            if (!code) {
-              warnings.push(label + ': ไม่มีรหัสทรัพย์สิน จึงไม่ปรับสต๊อกให้');
-              return;
-            }
+            const label = ni.name || oi.name || code || 'รายการที่ ' + (p.idx + 1);
+            const fail = msg => {
+              if (removed) warnings.push(msg + ' — ลบออกจากเอกสารแล้วแต่ไม่ได้คืนสต๊อก');else throw new Error(msg);
+            };
             if (delta > 0) {
+              if (!code) {
+                warnings.push(label + ': ไม่มีรหัสทรัพย์สิน จึงไม่ปรับสต๊อกให้');
+                continue;
+              }
               const sk = srcSite ? findAsset(code, srcSite) : null;
               if (sk) {
                 const have = getQty(sk);
@@ -2136,62 +2318,84 @@ async function api(action, payload = {}) {
               }
             } else {
               const need = -delta;
-              const dk = findAsset(code, destSite);
-              if (!dk) throw new Error(`ไม่พบทรัพย์สินปลายทางที่ ${destSite || '-'} สำหรับ ${code} จึงลดจำนวนไม่ได้`);
+              const byKey = oi.key && assets[oi.key] && String(assets[oi.key].site || '') === destSite ? oi.key : null;
+              const dk = (code ? findAsset(code, destSite) : null) || byKey;
+              if (!dk) {
+                fail(`ไม่พบ ${label} ที่ปลายทาง ${destSite || '-'}`);
+                continue;
+              }
               const have = getQty(dk);
-              if (have < need) throw new Error(`จำนวนปลายทางไม่พอลดสำหรับ ${code} ที่ ${destSite} (มี ${have}, ต้องลด ${need})`);
-              curQty[dk] = have - need;
-              pushHist(dk, {
+              if (have < need) {
+                fail(`จำนวน ${label} ที่ปลายทางไม่พอ (มี ${have}, ต้องคืน ${need})`);
+                continue;
+              }
+              const sk = srcSite ? (code ? findAsset(code, srcSite) : null) || (oi.key && oi.key !== dk && assets[oi.key] && String(assets[oi.key].site || '') === srcSite ? oi.key : null) : null;
+              const back = {
                 from: destSite,
                 to: srcSite,
                 when,
                 by: by || '',
-                note: 'ปรับลด/คืนจากการแก้ไขใบส่งของ',
                 docNo,
                 qty: need,
-                adjust: true,
-                splitOut: need
-              });
-              const sk = srcSite ? findAsset(code, srcSite) : null;
+                adjust: true
+              };
               if (sk) {
+                curQty[dk] = have - need;
+                pushHist(dk, {
+                  ...back,
+                  note: removed ? 'ถอนออกจากใบส่งของ (แก้ไข)' : 'ปรับลด/คืนจากการแก้ไขใบส่งของ',
+                  splitOut: need
+                });
                 curQty[sk] = getQty(sk) + need;
                 pushHist(sk, {
-                  from: destSite,
-                  to: srcSite,
-                  when,
-                  by: by || '',
-                  note: 'คืนจำนวนจากการแก้ไขใบส่งของ',
-                  docNo,
-                  qty: need,
-                  adjust: true
+                  ...back,
+                  note: removed ? 'รับคืนจากการถอนรายการในใบส่งของ' : 'คืนจำนวนจากการแก้ไขใบส่งของ'
+                });
+              } else if (srcSite && have === need) {
+                siteSet[dk] = {
+                  site: srcSite,
+                  subSite: oi.fromSubSite || ''
+                };
+                pushHist(dk, {
+                  ...back,
+                  fromSubSite: (assets[dk] || {}).subSite || '',
+                  toSubSite: oi.fromSubSite || '',
+                  note: removed ? 'ถอนออกจากใบส่งของ (แก้ไข) — ย้ายกลับต้นทาง' : 'คืนต้นทางทั้งหมดจากการแก้ไขใบส่งของ'
                 });
               } else if (srcSite) {
-                const base = assets[dk] ? assets[dk] : {
-                  assetCode: code,
-                  name: ni.name || '',
-                  unit: ni.unit || ''
-                };
+                curQty[dk] = have - need;
+                pushHist(dk, {
+                  ...back,
+                  note: removed ? 'ถอนออกจากใบส่งของ (แก้ไข)' : 'ปรับลด/คืนจากการแก้ไขใบส่งของ',
+                  splitOut: need
+                });
                 const nk = _assetDb.ref('/assets').push().key;
                 newAssets[nk] = {
-                  ...base,
+                  ...assets[dk],
                   quantity: need,
                   site: srcSite,
+                  subSite: oi.fromSubSite || '',
                   updatedAt: when,
                   transferHistory: [{
-                    from: destSite,
-                    to: srcSite,
-                    when,
-                    by: by || '',
-                    note: 'คืนจากการแก้ไขใบส่งของ',
-                    docNo,
-                    qty: need,
-                    adjust: true
+                    ...back,
+                    note: removed ? 'คืนจากการถอนรายการในใบส่งของ' : 'คืนจากการแก้ไขใบส่งของ'
                   }]
                 };
               } else {
-                warnings.push(`${code}: ไม่ทราบโครงการต้นทาง จึงลดปลายทางโดยไม่คืนต้นทาง`);
+                curQty[dk] = have - need;
+                pushHist(dk, {
+                  ...back,
+                  note: 'ปรับลดจากการแก้ไขใบส่งของ',
+                  splitOut: need
+                });
+                warnings.push(`${label}: ไม่ทราบโครงการต้นทาง จึงลดปลายทางโดยไม่คืนต้นทาง`);
               }
             }
+          }
+          Object.keys(siteSet).forEach(k => {
+            updates['/assets/' + k + '/site'] = siteSet[k].site;
+            updates['/assets/' + k + '/subSite'] = siteSet[k].subSite;
+            updates['/assets/' + k + '/updatedAt'] = when;
           });
           Object.keys(curQty).forEach(k => {
             updates['/assets/' + k + '/quantity'] = curQty[k];
@@ -2210,19 +2414,43 @@ async function api(action, payload = {}) {
         };
         delete clean.key;
         delete clean.when;
-        if (Array.isArray(clean.items)) clean.items = clean.items.map(x => x && x.kind === 'machine' ? {
-          ...x,
-          quantity: 1
-        } : x);
+        if (Array.isArray(clean.items)) clean.items = clean.items.filter(Boolean).map(x => {
+          const {
+            _orig,
+            _new,
+            _max,
+            ...it
+          } = x;
+          Object.keys(it).forEach(k => {
+            if (it[k] === undefined) delete it[k];
+          });
+          return it.kind === 'machine' ? {
+            ...it,
+            quantity: 1
+          } : it;
+        });
+        if (Array.isArray(clean.items) && !clean.items.length) throw new Error('ใบส่งของต้องมีอย่างน้อย 1 รายการ · ถ้าไม่ใช้แล้วให้ "ยกเลิก" ใบส่งของแทน');
         clean.updatedAt = when;
         clean.updatedBy = by || '';
         Object.keys(clean).forEach(kk => {
           updates['/deliveryOrders/' + key + '/' + kk] = clean[kk];
         });
-        await _assetDb.ref().update(updates);
+        if (Object.keys(mcUpdates).length) await _db.ref().update(mcUpdates);
+        try {
+          await _assetDb.ref().update(updates);
+        } catch (err) {
+          if (Object.keys(mcRevert).length) {
+            try {
+              await _db.ref().update(mcRevert);
+            } catch (e2) {}
+          }
+          throw err;
+        }
         return {
           ok: true,
-          warnings
+          warnings,
+          items: clean.items,
+          machines: machinesOut
         };
       }
     case 'updateRepairProblems':
@@ -2502,7 +2730,7 @@ window.api = async function (action, payload = {}) {
   return res;
 };
 
-/* ---- block 2 (ต้นฉบับบรรทัด 2257) ---- */
+/* ---- block 2 (ต้นฉบับบรรทัด 2370) ---- */
 const STATUSES = [{
   key: "new",
   label: "ใหม่",
@@ -3394,7 +3622,7 @@ window.extractKeywords = function (text) {
   return found.concat(out);
 };
 
-/* ---- block 3 (ต้นฉบับบรรทัด 2743) ---- */
+/* ---- block 3 (ต้นฉบับบรรทัด 2856) ---- */
 const DELREQ_SEEN_KEY = "rms_delreq_seen";
 window.__DELREQ = {
   list: [],
@@ -3549,7 +3777,7 @@ window.__DELREQ = {
   }
 };
 
-/* ---- block 4 (ต้นฉบับบรรทัด 2873) ---- */
+/* ---- block 4 (ต้นฉบับบรรทัด 2986) ---- */
 const JOBALERT_ROLES = ["Admin", "Technician"];
 const JOBALERT_HOURS = [8, 11, 13, 17];
 const JOBALERT_SEEN = "rms_jobalert_seen";
@@ -3731,10 +3959,10 @@ window.__JOBALERT = {
   }
 };
 
-/* ---- block 5 (ต้นฉบับบรรทัด 3018) ---- */
+/* ---- block 5 (ต้นฉบับบรรทัด 3131) ---- */
 
 
-/* ---- block 6 (ต้นฉบับบรรทัด 3021) ---- */
+/* ---- block 6 (ต้นฉบับบรรทัด 3134) ---- */
 const FCM_VAPID_KEY = "";
 const FCM_ON_KEY = "rms_fcm_on";
 window.__FCM = {
@@ -3912,7 +4140,7 @@ window.__FCM = {
   }
 };
 
-/* ---- block 7 (ต้นฉบับบรรทัด 3148) ---- */
+/* ---- block 7 (ต้นฉบับบรรทัด 3261) ---- */
 window.NOTIFY_ROLES = ["Admin", "Technician"];
 window.askNotifyPermission = function (user) {
   try {
@@ -4773,7 +5001,7 @@ window.deleteWithApproval = async function (opts) {
   return false;
 };
 
-/* ---- block 8 (ต้นฉบับบรรทัด 3661) ---- */
+/* ---- block 8 (ต้นฉบับบรรทัด 3774) ---- */
 const DELREQ_STATUS = {
   pending: {
     label: "รออนุมัติ",
@@ -5342,7 +5570,7 @@ function DeleteApprovals({
 }
 window.DeleteApprovals = DeleteApprovals;
 
-/* ---- block 9 (ต้นฉบับบรรทัด 3927) ---- */
+/* ---- block 9 (ต้นฉบับบรรทัด 4040) ---- */
 const {
   useState,
   useEffect,
@@ -5591,7 +5819,7 @@ Object.assign(window, {
   simulate
 });
 
-/* ---- block 10 (ต้นฉบับบรรทัด 4030) ---- */
+/* ---- block 10 (ต้นฉบับบรรทัด 4143) ---- */
 function InstallAppButton() {
   const [, force] = React.useReducer(x => x + 1, 0);
   const [busy, setBusy] = React.useState(false);
@@ -5819,7 +6047,7 @@ function Login({
 }
 window.Login = Login;
 
-/* ---- block 11 (ต้นฉบับบรรทัด 4213) ---- */
+/* ---- block 11 (ต้นฉบับบรรทัด 4326) ---- */
 function sigCanvasToDataUrl(src, dropWhite) {
   const w = src.width,
     h = src.height;
@@ -7023,7 +7251,7 @@ function Sidebar({
 }
 window.Sidebar = Sidebar;
 
-/* ---- block 12 (ต้นฉบับบรรทัด 4654) ---- */
+/* ---- block 12 (ต้นฉบับบรรทัด 4767) ---- */
 function Projects({
   user
 }) {
@@ -7699,7 +7927,7 @@ function ProjectForm({
 }
 window.Projects = Projects;
 
-/* ---- block 13 (ต้นฉบับบรรทัด 4927) ---- */
+/* ---- block 13 (ต้นฉบับบรรทัด 5040) ---- */
 window.parseLatLng = function (text) {
   const s = String(text || "").trim();
   if (!s) return null;
@@ -8096,7 +8324,7 @@ function JobCard({
 }
 window.JobCard = JobCard;
 
-/* ---- block 14 (ต้นฉบับบรรทัด 5173) ---- */
+/* ---- block 14 (ต้นฉบับบรรทัด 5286) ---- */
 function Dashboard({
   user,
   goTo
@@ -9734,7 +9962,7 @@ function Dashboard({
 }
 window.Dashboard = Dashboard;
 
-/* ---- block 15 (ต้นฉบับบรรทัด 5833) ---- */
+/* ---- block 15 (ต้นฉบับบรรทัด 5946) ---- */
 function Repairs({
   user
 }) {
@@ -13025,7 +13253,7 @@ window.RepairDetail = RepairDetail;
 window.EditRepairModal = EditRepairModal;
 window.AssessModal = AssessModal;
 
-/* ---- block 16 (ต้นฉบับบรรทัด 7054) ---- */
+/* ---- block 16 (ต้นฉบับบรรทัด 7167) ---- */
 function Users({
   user
 }) {
@@ -13597,7 +13825,7 @@ function UserForm({
 }
 window.Users = Users;
 
-/* ---- block 17 (ต้นฉบับบรรทัด 7238) ---- */
+/* ---- block 17 (ต้นฉบับบรรทัด 7351) ---- */
 function Categories({
   user
 }) {
@@ -13860,7 +14088,7 @@ function CatForm({
 }
 window.Categories = Categories;
 
-/* ---- block 18 (ต้นฉบับบรรทัด 7326) ---- */
+/* ---- block 18 (ต้นฉบับบรรทัด 7439) ---- */
 function gdriveThumb(url, sz = 600) {
   if (!url) return null;
   let m = url.match(/\/d\/([a-zA-Z0-9_-]+)/);
@@ -17090,7 +17318,7 @@ function MachineDetail({
 }
 window.Machines = Machines;
 
-/* ---- block 19 (ต้นฉบับบรรทัด 8335) ---- */
+/* ---- block 19 (ต้นฉบับบรรทัด 8448) ---- */
 function WithdrawalLogo() {
   return React.createElement("svg", {
     className: "paper-logo",
@@ -21256,7 +21484,7 @@ function MachineTransferHistory({
   }, "\u0E44\u0E21\u0E48\u0E1E\u0E1A\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22"), React.createElement("div", null, "\u0E22\u0E31\u0E07\u0E44\u0E21\u0E48\u0E21\u0E35\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23\u0E23\u0E30\u0E2B\u0E27\u0E48\u0E32\u0E07\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23"))))))));
 }
 
-/* ---- block 20 (ต้นฉบับบรรทัด 9697) ---- */
+/* ---- block 20 (ต้นฉบับบรรทัด 9810) ---- */
 function ReporterDashboard({
   user,
   goTo
@@ -22598,7 +22826,7 @@ Object.assign(window, {
   MyRepairs
 });
 
-/* ---- block 21 (ต้นฉบับบรรทัด 10088) ---- */
+/* ---- block 21 (ต้นฉบับบรรทัด 10201) ---- */
 const ASSET_NO_NAME = "— ไม่ระบุชื่อ —";
 const fmtQtyUnits = byUnit => Object.entries(byUnit).map(([u, n]) => `${n.toLocaleString("th-TH")}${u ? " " + u : ""}`).join(" + ") || "0";
 function summarizeAssetsByName(list) {
@@ -24864,8 +25092,15 @@ function DeliveryOrders({
     });
     const upd = rows.map(x => x.key === doc.key ? {
       ...x,
-      ...patch
+      ...patch,
+      items: res && res.items || patch.items
     } : x);
+    Object.entries(res && res.machines || {}).forEach(([id, mv]) => {
+      window.__DATA.machines = (window.__DATA.machines || []).map(m => String(m.id) === String(id) ? {
+        ...m,
+        ...mv
+      } : m);
+    });
     window.__DATA.deliveryOrders = upd;
     setRows(upd);
     window.__DATA.assetRegistry = null;
@@ -25489,8 +25724,9 @@ function DeliveryOrderEdit({
     driverName: doc.driverName || "",
     note: doc.note || ""
   });
-  const [items, setItems] = React.useState(() => (doc.items || []).map(it => ({
-    ...it
+  const [items, setItems] = React.useState(() => (doc.items || []).map((it, i) => ({
+    ...it,
+    _orig: i
   })));
   const [saving, setSaving] = React.useState(false);
   const set = (k, v) => setF(prev => ({
@@ -25501,6 +25737,79 @@ function DeliveryOrderEdit({
     ...it,
     [k]: v
   } : it));
+  const removeItem = i => setItems(prev => prev.filter((_, idx) => idx !== i));
+  const dest = doc.toProject || "";
+  const [adder, setAdder] = React.useState("");
+  const [pickQ, setPickQ] = React.useState("");
+  const [assets, setAssets] = React.useState(() => window.__ASSETSYNC && window.__ASSETSYNC.assets || window.__DATA.assetRegistry || null);
+  React.useEffect(() => {
+    if (adder !== "asset" || assets) return;
+    window.api("loadAssetRegistry").then(list => setAssets(list || [])).catch(e => {
+      setAssets([]);
+      Swal.fire({
+        icon: "error",
+        title: "โหลดทะเบียนทรัพย์สินไม่สำเร็จ",
+        text: e.message
+      });
+    });
+  }, [adder]);
+  const usedKeys = new Set(items.map(it => it.key).filter(Boolean));
+  const kw = pickQ.trim().toLowerCase();
+  const match = vals => !kw || vals.some(v => String(v || "").toLowerCase().includes(kw));
+  const assetChoices = adder !== "asset" || !assets ? [] : assets.filter(a => (Number(a.quantity) || 0) > 0 && String(a.site || "") !== dest && !usedKeys.has(a.key)).filter(a => match([a.assetCode, a.id, a.name, a.brand, a.model, a.serial, a.site, a.subSite])).sort((x, y) => (String(y.site) === String(doc.fromProject)) - (String(x.site) === String(doc.fromProject)) || String(x.assetCode || "").localeCompare(String(y.assetCode || ""), "th")).slice(0, 200);
+  const machineChoices = adder !== "machine" ? [] : (window.__DATA.machines || []).filter(m => String(m.project || "") !== dest && !usedKeys.has("MC:" + m.id)).filter(m => match([m.code, m.name, m.brand, m.model, m.serial, m.project])).sort((x, y) => (String(y.project) === String(doc.fromProject)) - (String(x.project) === String(doc.fromProject)) || String(x.code || "").localeCompare(String(y.code || ""), "th")).slice(0, 200);
+  const addAsset = key => {
+    const a = (assets || []).find(x => x.key === key);
+    if (!a) return;
+    setItems(prev => [...prev, {
+      key: a.key,
+      assetCode: a.assetCode || a.id || "",
+      name: a.name || "",
+      brand: a.brand || "",
+      model: a.model || "",
+      serial: a.serial || "",
+      unit: a.unit || "",
+      quantity: Number(a.quantity) || 1,
+      from: a.site || "",
+      fromSubSite: a.subSite || "",
+      _new: true,
+      _max: Number(a.quantity) || 0
+    }]);
+    setAdder("");
+    setPickQ("");
+  };
+  const addMachine = id => {
+    const m = (window.__DATA.machines || []).find(x => String(x.id) === String(id));
+    if (!m) return;
+    setItems(prev => [...prev, {
+      key: "MC:" + m.id,
+      kind: "machine",
+      machineId: m.id,
+      assetCode: m.code || "",
+      name: m.name || "",
+      brand: m.brand || "",
+      model: m.model || "",
+      serial: m.serial || "",
+      unit: "เครื่อง",
+      quantity: 1,
+      from: m.project || "",
+      fromSubSite: m.subSite || "",
+      _new: true
+    }]);
+    setAdder("");
+    setPickQ("");
+  };
+  const addCustom = () => setItems(prev => [...prev, {
+    key: "",
+    kind: "custom",
+    assetCode: "",
+    name: "",
+    unit: "",
+    quantity: 1,
+    from: doc.fromProject || "",
+    fromSubSite: doc.fromSubSite || "",
+    _new: true
+  }]);
   const submit = async () => {
     if (!String(f.docNo || "").trim()) {
       Swal.fire({
@@ -25522,23 +25831,71 @@ function DeliveryOrderEdit({
       vehiclePlate: f.vehiclePlate,
       driverName: f.driverName,
       note: f.note,
-      items: items.map(it => ({
-        ...it,
-        name: it.name,
-        quantity: Number(it.quantity) || 0,
-        unit: it.unit || ""
-      }))
+      items: items.map(it => {
+        const {
+          _max,
+          ...rest
+        } = it;
+        return {
+          ...rest,
+          name: it.name,
+          quantity: Number(it.quantity) || 0,
+          unit: it.unit || ""
+        };
+      })
     };
-    const changedQty = (doc.items || []).some((oi, i) => (Number(oi.quantity) || 0) !== (Number((items[i] || {}).quantity) || 0));
-    if (changedQty) {
+    if (!items.length) {
+      Swal.fire({
+        icon: "warning",
+        title: "ใบส่งของต้องมีอย่างน้อย 1 รายการ",
+        text: "ถ้าไม่ใช้ใบนี้แล้ว ให้กด \"ยกเลิก\" ใบส่งของแทน"
+      });
+      return;
+    }
+    const bad = items.find(it => it._new && it.kind === "custom" && !String(it.name || "").trim());
+    if (bad) {
+      Swal.fire({
+        icon: "warning",
+        title: "กรุณาใส่ชื่อรายการอื่น ๆ ที่เพิ่มใหม่"
+      });
+      return;
+    }
+    const badQty = items.find(it => it._new && it.kind !== "machine" && !((Number(it.quantity) || 0) > 0));
+    if (badQty) {
+      Swal.fire({
+        icon: "warning",
+        title: "จำนวนต้องมากกว่า 0",
+        text: badQty.name || badQty.assetCode || ""
+      });
+      return;
+    }
+    const over = items.find(it => it._new && it._max && (Number(it.quantity) || 0) > it._max);
+    if (over) {
+      Swal.fire({
+        icon: "warning",
+        title: "จำนวนเกินที่มีในต้นทาง",
+        text: `${over.name || over.assetCode}: มี ${over._max} ${over.unit || ""} ที่ ${window.projectShort(over.from)}`
+      });
+      return;
+    }
+    const old = doc.items || [];
+    const kept = new Set(items.map(it => it._orig).filter(x => typeof x === "number"));
+    const lbl = it => `${it.assetCode ? `[${it.assetCode}] ` : ""}${it.name || "(ไม่มีชื่อ)"}`;
+    const esc = v => String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    const removedRows = old.filter((_, i) => !kept.has(i));
+    const addedRows = items.filter(it => it._new);
+    const qtyRows = items.filter(it => typeof it._orig === "number" && it.kind !== "machine" && (Number(it.quantity) || 0) !== (Number((old[it._orig] || {}).quantity) || 0));
+    const effect = it => it.kind === "custom" ? "แก้บนเอกสารอย่างเดียว" : it.kind === "machine" ? "ย้ายเครื่อง" : "ย้ายสต๊อก";
+    const lines = [...removedRows.map(it => `<div>➖ ถอน ${esc(lbl(it))} ${esc(it.quantity)} ${esc(it.unit || "")} <span style="color:#64748B">— ${it.kind === "custom" ? "ลบจากเอกสารอย่างเดียว" : `คืนกลับ ${esc(window.projectShort(it.from || "-"))}`}</span></div>`), ...addedRows.map(it => `<div>➕ เพิ่ม ${esc(lbl(it))} ${esc(it.quantity)} ${esc(it.unit || "")} <span style="color:#64748B">— ${it.kind === "custom" ? "เพิ่มบนเอกสารอย่างเดียว" : `${effect(it)}จาก ${esc(window.projectShort(it.from || "-"))}`}</span></div>`), ...qtyRows.map(it => `<div>✏️ ${esc(lbl(it))}: ${esc((old[it._orig] || {}).quantity)} → ${esc(it.quantity)} ${esc(it.unit || "")}${it.kind === "custom" ? ' <span style="color:#64748B">— แก้บนเอกสารอย่างเดียว</span>' : ""}</div>`)];
+    if (lines.length) {
       const {
         isConfirmed
       } = await Swal.fire({
-        title: "ยืนยันปรับสต๊อกตามจำนวนใหม่?",
-        text: "ระบบจะย้ายส่วนต่างของจำนวนระหว่างโครงการต้นทางและปลายทางให้ตรงกับใบส่งของ",
+        title: "ยืนยันแก้รายการและปรับทะเบียน?",
+        html: `<div style="text-align:left;font-size:13.5px;line-height:1.7">${lines.join("")}</div><div style="font-size:12px;color:#64748B;margin-top:10px">ปลายทาง: ${esc(window.projectShort(dest) || "-")} · บันทึกลงประวัติการย้ายของแต่ละรายการ</div>`,
         icon: "question",
         showCancelButton: true,
-        confirmButtonText: "ใช่, บันทึกและปรับสต๊อก",
+        confirmButtonText: "ใช่, บันทึกและปรับทะเบียน",
         cancelButtonText: "ยกเลิก",
         confirmButtonColor: "#1E40AF"
       });
@@ -25669,14 +26026,43 @@ function DeliveryOrderEdit({
       fontSize: 14,
       display: "flex",
       alignItems: "center",
-      gap: 8
+      gap: 8,
+      flexWrap: "wrap"
     }
   }, React.createElement("i", {
     className: "fa-solid fa-boxes-stacked",
     style: {
       color: "var(--primary)"
     }
-  }), "\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23\u0E43\u0E19\u0E43\u0E1A\u0E2A\u0E48\u0E07\u0E02\u0E2D\u0E07 (", items.length, ")"), React.createElement("div", {
+  }), "\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23\u0E43\u0E19\u0E43\u0E1A\u0E2A\u0E48\u0E07\u0E02\u0E2D\u0E07 (", items.length, ")", React.createElement("div", {
+    style: {
+      flex: 1
+    }
+  }), React.createElement("button", {
+    type: "button",
+    className: `btn btn-sm ${adder === "asset" ? "btn-primary" : "btn-ghost"}`,
+    onClick: () => {
+      setAdder(a => a === "asset" ? "" : "asset");
+      setPickQ("");
+    }
+  }, React.createElement("i", {
+    className: "fa-solid fa-plus"
+  }), " \u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19"), React.createElement("button", {
+    type: "button",
+    className: `btn btn-sm ${adder === "machine" ? "btn-primary" : "btn-ghost"}`,
+    onClick: () => {
+      setAdder(a => a === "machine" ? "" : "machine");
+      setPickQ("");
+    }
+  }, React.createElement("i", {
+    className: "fa-solid fa-plus"
+  }), " \u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23"), React.createElement("button", {
+    type: "button",
+    className: "btn btn-ghost btn-sm",
+    onClick: addCustom
+  }, React.createElement("i", {
+    className: "fa-solid fa-plus"
+  }), " \u0E23\u0E32\u0E22\u0E01\u0E32\u0E23\u0E2D\u0E37\u0E48\u0E19 \u0E46")), React.createElement("div", {
     className: "hint",
     style: {
       margin: "4px 0 10px",
@@ -25687,7 +26073,149 @@ function DeliveryOrderEdit({
     style: {
       marginRight: 5
     }
-  }), "\u0E01\u0E32\u0E23\u0E41\u0E01\u0E49 \"\u0E08\u0E33\u0E19\u0E27\u0E19\" \u0E08\u0E30\u0E1B\u0E23\u0E31\u0E1A\u0E2A\u0E15\u0E4A\u0E2D\u0E01\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19\u0E15\u0E32\u0E21\u0E2A\u0E48\u0E27\u0E19\u0E15\u0E48\u0E32\u0E07 (\u0E22\u0E49\u0E32\u0E22\u0E40\u0E1E\u0E34\u0E48\u0E21/\u0E04\u0E37\u0E19\u0E23\u0E30\u0E2B\u0E27\u0E48\u0E32\u0E07\u0E15\u0E49\u0E19\u0E17\u0E32\u0E07-\u0E1B\u0E25\u0E32\u0E22\u0E17\u0E32\u0E07) \u0E41\u0E25\u0E30\u0E1A\u0E31\u0E19\u0E17\u0E36\u0E01\u0E25\u0E07\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22 \xB7 \u0E08\u0E31\u0E1A\u0E04\u0E39\u0E48\u0E14\u0E49\u0E27\u0E22\u0E23\u0E2B\u0E31\u0E2A\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19 \u0E23\u0E32\u0E22\u0E01\u0E32\u0E23\u0E17\u0E35\u0E48\u0E44\u0E21\u0E48\u0E21\u0E35\u0E23\u0E2B\u0E31\u0E2A\u0E08\u0E30\u0E1B\u0E23\u0E31\u0E1A\u0E2A\u0E15\u0E4A\u0E2D\u0E01\u0E43\u0E2B\u0E49\u0E44\u0E21\u0E48\u0E44\u0E14\u0E49"), React.createElement("div", {
+  }), "\u0E41\u0E01\u0E49 \"\u0E08\u0E33\u0E19\u0E27\u0E19\" = \u0E22\u0E49\u0E32\u0E22\u0E2A\u0E48\u0E27\u0E19\u0E15\u0E48\u0E32\u0E07\u0E23\u0E30\u0E2B\u0E27\u0E48\u0E32\u0E07\u0E15\u0E49\u0E19\u0E17\u0E32\u0E07-\u0E1B\u0E25\u0E32\u0E22\u0E17\u0E32\u0E07 \xB7 ", React.createElement("b", null, "\u0E25\u0E1A\u0E41\u0E16\u0E27"), " = \u0E04\u0E37\u0E19\u0E01\u0E25\u0E31\u0E1A\u0E15\u0E49\u0E19\u0E17\u0E32\u0E07 \xB7 ", React.createElement("b", null, "\u0E40\u0E1E\u0E34\u0E48\u0E21\u0E41\u0E16\u0E27"), " = \u0E22\u0E49\u0E32\u0E22\u0E08\u0E32\u0E01\u0E17\u0E35\u0E48\u0E2D\u0E22\u0E39\u0E48\u0E1B\u0E31\u0E08\u0E08\u0E38\u0E1A\u0E31\u0E19\u0E44\u0E1B\u0E1B\u0E25\u0E32\u0E22\u0E17\u0E32\u0E07 \xB7 \u0E17\u0E38\u0E01\u0E04\u0E23\u0E31\u0E49\u0E07\u0E1A\u0E31\u0E19\u0E17\u0E36\u0E01\u0E25\u0E07\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22 \xB7 \"\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23\u0E2D\u0E37\u0E48\u0E19 \u0E46\" \u0E41\u0E01\u0E49\u0E1A\u0E19\u0E40\u0E2D\u0E01\u0E2A\u0E32\u0E23\u0E2D\u0E22\u0E48\u0E32\u0E07\u0E40\u0E14\u0E35\u0E22\u0E27 \u0E44\u0E21\u0E48\u0E01\u0E23\u0E30\u0E17\u0E1A\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19"), adder && React.createElement("div", {
+    style: {
+      border: "1px solid var(--line)",
+      borderRadius: 10,
+      padding: 10,
+      marginBottom: 10,
+      background: "#FAFBFC",
+      display: "grid",
+      gap: 8
+    }
+  }, React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 8,
+      alignItems: "center"
+    }
+  }, React.createElement("i", {
+    className: `fa-solid ${adder === "asset" ? "fa-boxes-stacked" : "fa-truck-front"}`,
+    style: {
+      color: "var(--primary)"
+    }
+  }), React.createElement("input", {
+    className: "inp",
+    autoFocus: true,
+    value: pickQ,
+    onChange: e => setPickQ(e.target.value),
+    placeholder: adder === "asset" ? "ค้นหาทรัพย์สิน: รหัส / ชื่อ / ยี่ห้อ / โครงการ..." : "ค้นหาเครื่องจักร: รหัส / ชื่อ / ยี่ห้อ / โครงการ...",
+    style: {
+      flex: 1
+    }
+  }), React.createElement("button", {
+    type: "button",
+    className: "ia",
+    title: "\u0E1B\u0E34\u0E14",
+    onClick: () => {
+      setAdder("");
+      setPickQ("");
+    }
+  }, React.createElement("i", {
+    className: "fa-solid fa-xmark"
+  }))), adder === "asset" && !assets ? React.createElement("div", {
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 8,
+      color: "var(--muted)",
+      fontSize: 13
+    }
+  }, React.createElement("div", {
+    className: "spinner",
+    style: {
+      width: 15,
+      height: 15,
+      borderWidth: 2
+    }
+  }), "\u0E01\u0E33\u0E25\u0E31\u0E07\u0E42\u0E2B\u0E25\u0E14\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19...") : React.createElement("div", {
+    style: {
+      maxHeight: 220,
+      overflowY: "auto",
+      display: "grid",
+      gap: 4
+    }
+  }, (adder === "asset" ? assetChoices : machineChoices).length === 0 && React.createElement("div", {
+    style: {
+      fontSize: 13,
+      color: "var(--muted)",
+      padding: 6
+    }
+  }, "\u0E44\u0E21\u0E48\u0E1E\u0E1A\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23 (\u0E44\u0E21\u0E48\u0E41\u0E2A\u0E14\u0E07\u0E02\u0E2D\u0E07\u0E17\u0E35\u0E48\u0E2D\u0E22\u0E39\u0E48\u0E1B\u0E25\u0E32\u0E22\u0E17\u0E32\u0E07\u0E41\u0E25\u0E49\u0E27 \u0E2B\u0E23\u0E37\u0E2D\u0E21\u0E35\u0E43\u0E19\u0E43\u0E1A\u0E19\u0E35\u0E49\u0E41\u0E25\u0E49\u0E27)"), adder === "asset" && assetChoices.map(a => React.createElement("button", {
+    type: "button",
+    key: a.key,
+    onClick: () => addAsset(a.key),
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 8,
+      padding: "7px 10px",
+      border: "1px solid var(--line-soft)",
+      borderRadius: 8,
+      background: "#fff",
+      cursor: "pointer",
+      textAlign: "left",
+      fontFamily: "inherit",
+      fontSize: 13
+    }
+  }, React.createElement("span", {
+    className: "mono",
+    style: {
+      color: "var(--primary)",
+      minWidth: 70
+    }
+  }, a.assetCode || a.id || "—"), React.createElement("span", {
+    style: {
+      flex: 1,
+      minWidth: 0,
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap"
+    }
+  }, a.name || "(ไม่มีชื่อ)", a.brand ? ` · ${a.brand}` : ""), React.createElement("span", {
+    style: {
+      fontSize: 12,
+      color: "var(--muted)",
+      whiteSpace: "nowrap"
+    }
+  }, window.projectShort(a.site), " \xB7 \u0E21\u0E35 ", a.quantity, " ", a.unit || ""))), adder === "machine" && machineChoices.map(m => React.createElement("button", {
+    type: "button",
+    key: m.id,
+    onClick: () => addMachine(m.id),
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 8,
+      padding: "7px 10px",
+      border: "1px solid var(--line-soft)",
+      borderRadius: 8,
+      background: "#fff",
+      cursor: "pointer",
+      textAlign: "left",
+      fontFamily: "inherit",
+      fontSize: 13
+    }
+  }, React.createElement("span", {
+    className: "mono",
+    style: {
+      color: "var(--primary)",
+      minWidth: 70
+    }
+  }, m.code || "—"), React.createElement("span", {
+    style: {
+      flex: 1,
+      minWidth: 0,
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap"
+    }
+  }, m.name || "", m.brand ? ` · ${m.brand}` : "", m.model ? ` ${m.model}` : ""), React.createElement("span", {
+    style: {
+      fontSize: 12,
+      color: "var(--muted)",
+      whiteSpace: "nowrap"
+    }
+  }, window.projectShort(m.project) || "ไม่ระบุโครงการ"))))), React.createElement("div", {
     className: "table-wrap"
   }, React.createElement("table", {
     className: "data",
@@ -25702,38 +26230,80 @@ function DeliveryOrderEdit({
     style: {
       width: 110
     }
-  }, "\u0E2B\u0E19\u0E48\u0E27\u0E22"))), React.createElement("tbody", null, items.map((it, i) => React.createElement("tr", {
-    key: i
+  }, "\u0E2B\u0E19\u0E48\u0E27\u0E22"), React.createElement("th", {
+    style: {
+      width: 44
+    }
+  }))), React.createElement("tbody", null, items.map((it, i) => React.createElement("tr", {
+    key: it._new ? "n" + i + (it.key || "") : "o" + it._orig,
+    style: it._new ? {
+      background: "#F0FDF4"
+    } : undefined
   }, React.createElement("td", {
     style: {
       whiteSpace: "nowrap"
     }
-  }, it.assetCode ? React.createElement("span", {
+  }, it._new && it.kind === "custom" ? React.createElement("input", {
+    className: "inp",
+    value: it.assetCode || "",
+    onChange: e => setItem(i, "assetCode", e.target.value),
+    placeholder: "\u0E23\u0E2B\u0E31\u0E2A (\u0E16\u0E49\u0E32\u0E21\u0E35)",
+    style: {
+      width: 100
+    }
+  }) : it.assetCode ? React.createElement("span", {
     className: "ticket-id"
   }, it.assetCode) : React.createElement("span", {
     style: {
       color: "var(--muted)",
       fontSize: 12
     }
-  }, "\u0E44\u0E21\u0E48\u0E21\u0E35\u0E23\u0E2B\u0E31\u0E2A")), React.createElement("td", null, React.createElement("input", {
+  }, "\u0E44\u0E21\u0E48\u0E21\u0E35\u0E23\u0E2B\u0E31\u0E2A"), it._new && React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: "#15803D",
+      marginTop: 3
+    }
+  }, "+ \u0E40\u0E1E\u0E34\u0E48\u0E21\u0E43\u0E2B\u0E21\u0E48", it.kind !== "custom" && it.from ? ` · จาก ${window.projectShort(it.from)}` : ""), it.kind === "machine" && !it._new && React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: "var(--muted)",
+      marginTop: 3
+    }
+  }, "\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23")), React.createElement("td", null, React.createElement("input", {
     className: "inp",
     value: it.name || "",
-    onChange: e => setItem(i, "name", e.target.value)
+    onChange: e => setItem(i, "name", e.target.value),
+    placeholder: it.kind === "custom" ? "ชื่อรายการ เช่น อะไหล่ ชิ้นส่วน" : undefined
   })), React.createElement("td", null, React.createElement("input", {
     className: "inp",
     type: "number",
     min: "0",
+    max: it._max || undefined,
     value: it.quantity,
     onChange: e => setItem(i, "quantity", e.target.value),
     disabled: it.kind === "machine",
     title: it.kind === "machine" ? "เครื่องจักรย้ายทั้งคัน แก้จำนวนไม่ได้" : undefined
-  })), React.createElement("td", null, React.createElement("input", {
+  }), it._new && it._max > 0 && React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: "var(--muted)",
+      marginTop: 3
+    }
+  }, "\u0E21\u0E35 ", it._max, " \u0E17\u0E35\u0E48\u0E15\u0E49\u0E19\u0E17\u0E32\u0E07")), React.createElement("td", null, React.createElement("input", {
     className: "inp",
     value: it.unit || "",
     onChange: e => setItem(i, "unit", e.target.value),
     placeholder: "\u0E40\u0E0A\u0E48\u0E19 \u0E0A\u0E34\u0E49\u0E19"
-  })))), items.length === 0 && React.createElement("tr", null, React.createElement("td", {
-    colSpan: "4"
+  })), React.createElement("td", null, React.createElement("button", {
+    type: "button",
+    className: "ia danger",
+    title: it._new ? "เอาแถวนี้ออก" : it.kind === "custom" ? "ลบรายการนี้ออกจากเอกสาร" : "ถอนรายการนี้ออก — คืนกลับต้นทาง",
+    onClick: () => removeItem(i)
+  }, React.createElement("i", {
+    className: "fa-solid fa-trash"
+  }))))), items.length === 0 && React.createElement("tr", null, React.createElement("td", {
+    colSpan: "5"
   }, React.createElement("div", {
     className: "empty",
     style: {
@@ -25744,12 +26314,12 @@ function DeliveryOrderEdit({
     style: {
       fontSize: 13
     }
-  }, "\u0E44\u0E21\u0E48\u0E21\u0E35\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23"))))))));
+  }, "\u0E44\u0E21\u0E48\u0E21\u0E35\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23 \xB7 \u0E01\u0E14\u0E1B\u0E38\u0E48\u0E21\u0E40\u0E1E\u0E34\u0E48\u0E21\u0E14\u0E49\u0E32\u0E19\u0E1A\u0E19"))))))));
 }
 window.AssetRegistry = AssetRegistry;
 window.DeliveryOrders = DeliveryOrders;
 
-/* ---- block 22 (ต้นฉบับบรรทัด 11562) ---- */
+/* ---- block 22 (ต้นฉบับบรรทัด 11781) ---- */
 const PIN_LEN = 6;
 const PIN_MAX_FAIL = 5;
 const PIN_GRACE_MS = 60 * 1000;
@@ -26223,7 +26793,7 @@ function PinSetupModal({
 window.PinLockScreen = PinLockScreen;
 window.PinSetupModal = PinSetupModal;
 
-/* ---- block 23 (ต้นฉบับบรรทัด 11898) ---- */
+/* ---- block 23 (ต้นฉบับบรรทัด 12117) ---- */
 function Permissions({
   user
 }) {
@@ -26843,7 +27413,7 @@ function Permissions({
 }
 window.Permissions = Permissions;
 
-/* ---- block 24 (ต้นฉบับบรรทัด 12251) ---- */
+/* ---- block 24 (ต้นฉบับบรรทัด 12470) ---- */
 function WorkspacePicker({
   user,
   onContinue,
@@ -27993,6 +28563,8 @@ function RepairBacklog({
 }) {
   const [q, setQ] = React.useState("");
   const [proj, setProj] = React.useState("");
+  const [sub, setSub] = React.useState("");
+  const subOf = (r, g) => r.subSite || g && g.subSite || "";
   const [st, setSt] = React.useState("");
   const [sort, setSort] = React.useState("count");
   const [closed, setClosed] = React.useState({});
@@ -28025,6 +28597,7 @@ function RepairBacklog({
           sub: m ? [m.brand, m.model].filter(Boolean).join(" ") : [ai.brand, ai.model].filter(Boolean).join(" "),
           serial: m ? m.serial || "" : ai.serial || "",
           project: m ? m.project || "" : "",
+          subSite: m ? m.subSite || "" : ai.subSite || "",
           driver: m ? m.driverName || "" : "",
           repairs: []
         });
@@ -28033,7 +28606,11 @@ function RepairBacklog({
     });
     return [...map.values()].map(g => {
       g.repairs.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
-      g.project = g.project || (g.repairs[g.repairs.length - 1] || {}).project || "";
+      const last = g.repairs[g.repairs.length - 1] || {};
+      if (!g.project) {
+        g.project = last.project || "";
+        g.subSite = g.subSite || last.subSite || "";
+      }
       g.oldest = g.repairs.length ? daysOf(g.repairs[0].createdAt) : 0;
       g.openProblems = g.repairs.reduce((s, r) => s + window.getProblems(r).filter(p => p.status !== "done" && p.status !== "cancel").length, 0);
       g.cost = g.repairs.reduce((s, r) => s + (Number(r.cost) || 0), 0);
@@ -28042,12 +28619,12 @@ function RepairBacklog({
   }, [user, tick]);
   const kw = q.trim().toLowerCase();
   const shown = groups.map(g => {
-    const repairs = g.repairs.filter(r => (!proj || r.project === proj) && (!st || r.status === st));
+    const repairs = g.repairs.filter(r => (!proj || r.project === proj) && (!sub || subOf(r, g) === sub) && (!st || r.status === st));
     return repairs.length === g.repairs.length ? g : {
       ...g,
       repairs
     };
-  }).filter(g => g.repairs.length).filter(g => !kw || [g.code, g.name, g.sub, g.serial, g.project, g.driver].some(v => String(v || "").toLowerCase().includes(kw)) || g.repairs.some(r => [r.running, r.reporterName, (window.getUser(r.assignedId) || {}).name, ...window.getProblems(r).map(p => p.text)].some(v => String(v || "").toLowerCase().includes(kw)))).sort((a, b) => {
+  }).filter(g => g.repairs.length).filter(g => !kw || [g.code, g.name, g.sub, g.serial, g.project, g.subSite, g.driver].some(v => String(v || "").toLowerCase().includes(kw)) || g.repairs.some(r => [r.running, r.reporterName, r.subSite, (window.getUser(r.assignedId) || {}).name, ...window.getProblems(r).map(p => p.text)].some(v => String(v || "").toLowerCase().includes(kw)))).sort((a, b) => {
     if (a.none !== b.none) return a.none ? 1 : -1;
     if (sort === "oldest") return b.oldest - a.oldest || b.repairs.length - a.repairs.length;
     if (sort === "code") return String(a.code).localeCompare(String(b.code), "th");
@@ -28080,6 +28657,7 @@ function RepairBacklog({
         "ชื่อ": g.name,
         "ยี่ห้อ/รุ่น": g.sub,
         "โครงการ": r.project || g.project,
+        "ไซต์งานย่อย": subOf(r, g),
         "ใบค้างของคันนี้": i === 0 ? g.repairs.length : "",
         "เลขที่ใบแจ้งซ่อม": r.running || r.id,
         "วันที่แจ้ง": window.__DATA.fmtDate(r.createdAt),
@@ -28091,7 +28669,7 @@ function RepairBacklog({
         "ค่าใช้จ่าย": Number(r.cost) || 0
       })));
       const ws = XLSX.utils.json_to_sheet(data);
-      ws["!cols"] = [14, 24, 18, 24, 10, 22, 12, 9, 14, 50, 16, 16, 12].map(w => ({
+      ws["!cols"] = [14, 24, 18, 24, 14, 10, 22, 12, 9, 14, 50, 16, 16, 12].map(w => ({
         wch: w
       }));
       const wb = XLSX.utils.book_new();
@@ -28133,7 +28711,7 @@ function RepairBacklog({
     }
     const esc = v => String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const dt = v => window.fmtDateTH ? window.fmtDateTH(v) : window.__DATA.fmtDate(v);
-    const filt = [proj ? `โครงการ: ${window.projectShort(proj)}` : "ทุกโครงการ", st ? `สถานะ: ${window.getStatus(st).label}` : "", kw ? `ค้นหา: ${q.trim()}` : ""].filter(Boolean).join(" · ");
+    const filt = [proj ? `โครงการ: ${window.projectShort(proj)}${sub ? ` · ไซต์ ${sub}` : ""}` : "ทุกโครงการ", st ? `สถานะ: ${window.getStatus(st).label}` : "", kw ? `ค้นหา: ${q.trim()}` : ""].filter(Boolean).join(" · ");
     const cards = shown.map(g => {
       const rows = g.repairs.map((r, i) => {
         const probs = window.getProblems(r).map((p, pi) => {
@@ -28141,14 +28719,14 @@ function RepairBacklog({
           return `<div class="${fin ? "fin" : ""}">${pi + 1}. ${esc(p.text)}</div>`;
         }).join("");
         const tech = (window.getUser(r.assignedId) || {}).name || "";
-        return `<tr><td class="c">${i + 1}</td><td><b class="mono">${esc(r.running || r.id)}</b><div class="sm">${esc(dt(r.createdAt))}</div></td><td>${probs}</td>` + `<td>${esc(window.getStatus(r.status).label)}${tech ? `<div class="sm">${esc(tech)}</div>` : ""}</td><td class="r">${daysOf(r.createdAt)} วัน</td></tr>`;
+        return `<tr><td class="c">${i + 1}</td><td><b class="mono">${esc(r.running || r.id)}</b><div class="sm">${esc(dt(r.createdAt))}${r.subSite && r.subSite !== g.subSite ? ` · ${esc(r.subSite)}` : ""}</div></td><td>${probs}</td>` + `<td>${esc(window.getStatus(r.status).label)}${tech ? `<div class="sm">${esc(tech)}</div>` : ""}</td><td class="r">${daysOf(r.createdAt)} วัน</td></tr>`;
       }).join("");
       const blanks = Array.from({
         length: BLANK_ROWS
       }).map(() => `<tr class="blank"><td></td><td></td><td></td><td></td><td></td></tr>`).join("");
       const head = g.none ? "ไม่ระบุเครื่องจักร" : `<span class="mono">${esc(g.code)}</span> ${esc(g.name)}`;
-      const sub = [g.sub, g.serial ? `S/N ${g.serial}` : "", g.project ? window.projectShort(g.project) : "", g.driver].filter(Boolean).map(esc).join(" · ");
-      return `<div class="card"><div class="hd"><div><div class="ttl">${head}</div>${sub ? `<div class="sm">${sub}</div>` : ""}</div>` + `<div class="tags">ค้าง ${g.repairs.length} ใบ · อาการค้าง ${g.openProblems} · นานสุด ${g.oldest} วัน</div></div>` + `<table><colgroup><col style="width:6%"><col style="width:24%"><col style="width:44%"><col style="width:17%"><col style="width:9%"></colgroup>` + `<thead><tr><th>#</th><th>เลขที่ / วันที่แจ้ง</th><th>อาการ/ปัญหา</th><th>สถานะ / ผู้รับผิดชอบ</th><th class="r">ค้าง</th></tr></thead>` + `<tbody>${rows}${blanks}</tbody></table></div>`;
+      const subLine = [g.sub, g.serial ? `S/N ${g.serial}` : "", g.project ? window.projectShort(g.project) : "", g.subSite ? `ไซต์ ${g.subSite}` : "", g.driver].filter(Boolean).map(esc).join(" · ");
+      return `<div class="card"><div class="hd"><div><div class="ttl">${head}</div>${subLine ? `<div class="sm">${subLine}</div>` : ""}</div>` + `<div class="tags">ค้าง ${g.repairs.length} ใบ · อาการค้าง ${g.openProblems} · นานสุด ${g.oldest} วัน</div></div>` + `<table><colgroup><col style="width:6%"><col style="width:24%"><col style="width:44%"><col style="width:17%"><col style="width:9%"></colgroup>` + `<thead><tr><th>#</th><th>เลขที่ / วันที่แจ้ง</th><th>อาการ/ปัญหา</th><th>สถานะ / ผู้รับผิดชอบ</th><th class="r">ค้าง</th></tr></thead>` + `<tbody>${rows}${blanks}</tbody></table></div>`;
     }).join("");
     const html = `<!doctype html><html lang="th"><head><meta charset="utf-8"><title>สรุปรายการซ่อมค้างแต่ละคัน</title>
 <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;600;700&display=swap" rel="stylesheet">
@@ -28278,7 +28856,10 @@ tr.blank td{height:7.5mm}
     onChange: e => setQ(e.target.value)
   })), React.createElement("select", {
     value: proj,
-    onChange: e => setProj(e.target.value),
+    onChange: e => {
+      setProj(e.target.value);
+      setSub("");
+    },
     style: {
       padding: "9px 12px",
       border: "1px solid var(--line)",
@@ -28291,7 +28872,25 @@ tr.blank td{height:7.5mm}
   }, "\u0E17\u0E38\u0E01\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23"), projects.map(p => React.createElement("option", {
     key: p,
     value: p
-  }, window.projectShort(p)))), React.createElement("select", {
+  }, window.projectShort(p)))), proj && (() => {
+    const sites = [...new Set([...(window.projectSites(proj) || []), ...groups.flatMap(g => g.repairs.filter(r => r.project === proj).map(r => subOf(r, g)))].filter(Boolean))];
+    return sites.length ? React.createElement("select", {
+      value: sub,
+      onChange: e => setSub(e.target.value),
+      style: {
+        padding: "9px 12px",
+        border: "1px solid var(--line)",
+        borderRadius: 10,
+        background: "#fff",
+        fontFamily: "inherit"
+      }
+    }, React.createElement("option", {
+      value: ""
+    }, "\u0E17\u0E38\u0E01\u0E44\u0E0B\u0E15\u0E4C\u0E07\u0E32\u0E19\u0E22\u0E48\u0E2D\u0E22"), sites.map(x => React.createElement("option", {
+      key: x,
+      value: x
+    }, x))) : null;
+  })(), React.createElement("select", {
     value: st,
     onChange: e => setSt(e.target.value),
     style: {
@@ -28455,7 +29054,17 @@ tr.blank td{height:7.5mm}
       style: {
         marginRight: 4
       }
-    }), window.projectShort(g.project)), g.driver && React.createElement("span", null, React.createElement("i", {
+    }), window.projectShort(g.project)), g.subSite && React.createElement("span", {
+      style: {
+        fontWeight: 500,
+        color: "var(--primary)"
+      }
+    }, React.createElement("i", {
+      className: "fa-solid fa-sitemap",
+      style: {
+        marginRight: 4
+      }
+    }), g.subSite), g.driver && React.createElement("span", null, React.createElement("i", {
       className: "fa-solid fa-user",
       style: {
         marginRight: 4
@@ -28579,7 +29188,18 @@ tr.blank td{height:7.5mm}
           color: "var(--muted)",
           marginTop: 3
         }
-      }, window.fmtDateTH ? window.fmtDateTH(r.createdAt) : window.__DATA.fmtDate(r.createdAt), (!g.project || r.project !== g.project) && r.project ? ` · ${window.projectShort(r.project)}` : "")), React.createElement("td", {
+      }, window.fmtDateTH ? window.fmtDateTH(r.createdAt) : window.__DATA.fmtDate(r.createdAt), (!g.project || r.project !== g.project) && r.project ? ` · ${window.projectShort(r.project)}` : ""), r.subSite && (r.subSite !== g.subSite || r.project !== g.project) && React.createElement("div", {
+        style: {
+          fontSize: 11.5,
+          color: "var(--primary)",
+          marginTop: 2
+        }
+      }, React.createElement("i", {
+        className: "fa-solid fa-sitemap",
+        style: {
+          marginRight: 4
+        }
+      }), r.subSite)), React.createElement("td", {
         style: td
       }, React.createElement("div", {
         style: {

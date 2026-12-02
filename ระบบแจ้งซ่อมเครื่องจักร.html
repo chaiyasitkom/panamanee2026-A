@@ -1989,6 +1989,7 @@ async function api(action, payload = {}) {
       const when = new Date().toISOString();
       const updates = {};
       const warnings = [];
+      const mcUpdates = {}, mcRevert = {}, machinesOut = {};   // เครื่องจักรอยู่คนละฐานข้อมูล (_db)
 
       if (adjustStock) {
         const [doSnap, aSnap] = await Promise.all([
@@ -2014,23 +2015,108 @@ async function api(action, payload = {}) {
           return String(a.assetCode || a.id || '') === String(code) && String(a.site || '') === String(site);
         });
 
-        newItems.forEach((ni, i) => {
-          const oi = oldItems[i] || {};
-          if ((oi.kind || ni.kind) === 'custom') return;   // รายการอื่นๆ แก้จำนวนบนเอกสารได้ ไม่ปรับทะเบียน
-          if ((oi.kind || ni.kind) === 'machine') {   // เครื่องจักรย้ายทั้งคันเสมอ แก้จำนวนไม่ได้
-            if ((Number(ni.quantity) || 0) !== (Number(oi.quantity) || 0)) warnings.push((ni.name || oi.name || 'เครื่องจักร') + ': เครื่องจักรแก้จำนวนไม่ได้ (ย้ายทั้งคัน)');
-            return;
+        // จับคู่รายการใหม่กับรายการเดิมด้วย _orig (ตำแหน่งในใบเดิม) — รองรับการลบ/เพิ่ม/สลับแถว
+        // หน้าเว็บรุ่นเก่าไม่ส่ง _orig มา → จับคู่ตามลำดับแถวแบบเดิม
+        const destSub = String((patch && patch.toSubSite != null) ? patch.toSubSite : (old.toSubSite || ''));
+        const hasOrig = newItems.some(x => x && (x._orig !== undefined || x._new));   // หน้าแก้ไขรุ่นใหม่ติด _orig/_new ทุกแถว
+        const pairs = newItems.map((ni, i) => {
+          const oi = hasOrig ? ((typeof ni._orig === 'number' && oldItems[ni._orig]) || null) : (oldItems[i] || null);
+          return { ni, oi, isNew: !oi, idx: i };
+        });
+        if (hasOrig) {
+          const kept = new Set(newItems.map(x => x && x._orig).filter(x => typeof x === 'number'));
+          oldItems.forEach((oi, i) => { if (oi && !kept.has(i)) pairs.push({ ni: { ...oi, quantity: 0 }, oi, removed: true, idx: i }); });
+        }
+        const siteSet = {};                     // ย้ายทั้งรายการ (เปลี่ยนโครงการของ record เดิม)
+        let mallCache = null;
+        const machinesDb = async () => mallCache || (mallCache = (await _db.ref('/machines').get()).val() || {});
+        const machineKey = (all, id) => all[id] ? id : Object.keys(all).find(k => all[k] && String(all[k].id) === String(id));
+        const mcSet = (mk, m, project, subSite, hist) => {
+          mcUpdates['/machines/' + mk + '/project'] = project;
+          mcUpdates['/machines/' + mk + '/subSite'] = subSite;
+          mcUpdates['/machines/' + mk + '/transferHistory'] = hist;
+          mcRevert['/machines/' + mk + '/project'] = m.project || '';
+          mcRevert['/machines/' + mk + '/subSite'] = m.subSite || '';
+          mcRevert['/machines/' + mk + '/transferHistory'] = Array.isArray(m.transferHistory) ? m.transferHistory : [];
+          machinesOut[m.id || mk] = { project, subSite, transferHistory: hist };
+        };
+
+        for (const p of pairs) {
+          const { ni, oi, isNew, removed } = p;
+          const kind = (oi && oi.kind) || ni.kind || '';
+          if (kind === 'custom') continue;   // รายการอื่นๆ แก้/ลบ/เพิ่มบนเอกสารได้ ไม่ปรับทะเบียน
+
+          // ── เครื่องจักร: ย้ายทั้งคันเสมอ ──
+          if (kind === 'machine') {
+            const all = await machinesDb();
+            const id = (oi && oi.machineId) || ni.machineId || String(ni.key || '').replace(/^MC:/, '');
+            const mk = machineKey(all, id);
+            const m = mk && all[mk];
+            const label = ni.name || (oi && oi.name) || 'เครื่องจักร';
+            const hist = m && Array.isArray(m.transferHistory) ? m.transferHistory.slice() : [];
+            if (removed) {
+              const back = oi.from && oi.from !== 'ไม่ระบุ' ? oi.from : '';
+              if (!m) { warnings.push(label + ': ไม่พบในทะเบียนเครื่องจักร จึงย้ายกลับต้นทางให้ไม่ได้'); continue; }
+              if (String(m.project || '') !== destSite) { warnings.push(`${label}: ไม่ได้อยู่ที่ ${destSite || '-'} แล้ว (อยู่ที่ ${m.project || '-'}) จึงไม่ย้ายกลับ`); continue; }
+              if (!back) { warnings.push(label + ': ไม่ทราบโครงการต้นทาง จึงไม่ย้ายกลับ'); continue; }
+              mcSet(mk, m, back, oi.fromSubSite || '', hist.concat([{ from: destSite, to: back, fromSubSite: m.subSite || '', toSubSite: oi.fromSubSite || '',
+                when, recordedAt: when, by: by || '', note: 'ถอนออกจากใบส่งของ (แก้ไข) — ย้ายกลับต้นทาง', docNo }]));
+            } else if (isNew) {
+              if (!m) throw new Error(label + ': ไม่พบในทะเบียนเครื่องจักร');
+              const from = m.project || '', fromSub = m.subSite || '';
+              if (from === destSite) warnings.push(`${label}: อยู่ที่ ${destSite} อยู่แล้ว จึงไม่ได้ย้าย`);
+              else mcSet(mk, m, destSite, destSub, hist.concat([{ from: from || 'ไม่ระบุ', to: destSite, fromSubSite: fromSub, toSubSite: destSub,
+                when, recordedAt: when, by: by || '', note: 'เพิ่มในใบส่งของ (แก้ไข)', docNo }]));
+              Object.assign(ni, { key: 'MC:' + (m.id || mk), kind: 'machine', machineId: m.id || mk, assetCode: m.code || '', name: ni.name || m.name || '',
+                brand: m.brand || '', model: m.model || '', serial: m.serial || '', quantity: 1, totalBefore: 1, partial: false,
+                unit: ni.unit || 'เครื่อง', from, fromSubSite: fromSub });
+            } else if ((Number(ni.quantity) || 0) !== (Number(oi.quantity) || 0)) {
+              warnings.push(label + ': เครื่องจักรแก้จำนวนไม่ได้ (ย้ายทั้งคัน)');
+            }
+            continue;
           }
+
+          // ── ทรัพย์สินที่เพิ่มเข้าใบ: ย้ายจากที่อยู่ปัจจุบันไปปลายทาง (เหมือนตอนออกใบ) ──
+          if (isNew) {
+            const sk = ni.key && assets[ni.key] ? ni.key : null;
+            const label = ni.name || ni.assetCode || 'รายการใหม่';
+            if (!sk) throw new Error(label + ': ไม่พบในทะเบียนทรัพย์สิน (อาจถูกลบหรือย้ายไปแล้ว)');
+            const a = assets[sk];
+            const total = getQty(sk);
+            const qty = Number(ni.quantity) || 0;
+            if (qty <= 0) throw new Error(label + ': จำนวนต้องมากกว่า 0');
+            if (total > 0 && qty > total) throw new Error(`สต๊อกไม่พอสำหรับ ${label} ที่ ${a.site || '-'} (มี ${total}, ต้องการ ${qty})`);
+            const from = a.site || '', fromSub = a.subSite || '';
+            if (from === destSite) throw new Error(`${label} อยู่ที่ ${destSite} อยู่แล้ว`);
+            const partial = total > 0 && qty < total;
+            const entry = { from, to: destSite, fromSubSite: fromSub, toSubSite: destSub, when, by: by || '', note: 'เพิ่มในใบส่งของ (แก้ไข)', docNo, qty, partial, adjust: true };
+            if (!partial) {
+              siteSet[sk] = { site: destSite, subSite: destSub };
+              pushHist(sk, entry);
+            } else {
+              curQty[sk] = total - qty;
+              pushHist(sk, { ...entry, splitOut: qty });
+              const nk = _assetDb.ref('/assets').push().key;
+              newAssets[nk] = { ...a, quantity: qty, site: destSite, subSite: destSub, updatedAt: when, splitFrom: sk,
+                transferHistory: (Array.isArray(a.transferHistory) ? a.transferHistory : []).concat([entry]) };
+            }
+            Object.assign(ni, { key: sk, assetCode: a.assetCode || a.id || '', name: ni.name || a.name || '', brand: a.brand || '', model: a.model || '',
+              serial: a.serial || '', unit: ni.unit || a.unit || '', from, fromSubSite: fromSub, totalBefore: total, partial });
+            continue;
+          }
+
+          // ── ทรัพย์สินเดิม: ปรับตามส่วนต่างจำนวน (ลบแถว = ลดเป็น 0 = คืนต้นทางทั้งหมด) ──
           const oldQty = Number(oi.quantity) || 0;
           const newQty = Number(ni.quantity) || 0;
           const delta = newQty - oldQty;
-          if (delta === 0) return;
+          if (delta === 0) continue;
           const code = ni.assetCode || oi.assetCode || '';
           const srcSite = oi.from || ni.from || '';
-          const label = ni.name || oi.name || code || ('รายการที่ ' + (i + 1));
-          if (!code) { warnings.push(label + ': ไม่มีรหัสทรัพย์สิน จึงไม่ปรับสต๊อกให้'); return; }
+          const label = ni.name || oi.name || code || ('รายการที่ ' + (p.idx + 1));
+          const fail = (msg) => { if (removed) warnings.push(msg + ' — ลบออกจากเอกสารแล้วแต่ไม่ได้คืนสต๊อก'); else throw new Error(msg); };
 
           if (delta > 0) {
+            if (!code) { warnings.push(label + ': ไม่มีรหัสทรัพย์สิน จึงไม่ปรับสต๊อกให้'); continue; }
             // ย้ายเพิ่ม delta หน่วย จากต้นทาง -> ปลายทาง
             const sk = srcSite ? findAsset(code, srcSite) : null;
             if (sk) {
@@ -2051,26 +2137,41 @@ async function api(action, payload = {}) {
               newAssets[nk] = { ...base, quantity: delta, site: destSite, updatedAt: when, transferHistory: [{ from: srcSite, to: destSite, when, by: by || '', note: 'สร้างจากการแก้ไขใบส่งของ', docNo, qty: delta, adjust: true }] };
             }
           } else {
-            // ลดจำนวน => คืน need หน่วย จากปลายทาง -> ต้นทาง
+            // ลดจำนวน/ลบแถว => คืน need หน่วย จากปลายทาง -> ต้นทาง
             const need = -delta;
-            const dk = findAsset(code, destSite);
-            if (!dk) throw new Error(`ไม่พบทรัพย์สินปลายทางที่ ${destSite || '-'} สำหรับ ${code} จึงลดจำนวนไม่ได้`);
+            const byKey = oi.key && assets[oi.key] && String(assets[oi.key].site || '') === destSite ? oi.key : null;
+            const dk = (code ? findAsset(code, destSite) : null) || byKey;
+            if (!dk) { fail(`ไม่พบ ${label} ที่ปลายทาง ${destSite || '-'}`); continue; }
             const have = getQty(dk);
-            if (have < need) throw new Error(`จำนวนปลายทางไม่พอลดสำหรับ ${code} ที่ ${destSite} (มี ${have}, ต้องลด ${need})`);
-            curQty[dk] = have - need;
-            pushHist(dk, { from: destSite, to: srcSite, when, by: by || '', note: 'ปรับลด/คืนจากการแก้ไขใบส่งของ', docNo, qty: need, adjust: true, splitOut: need });
-            const sk = srcSite ? findAsset(code, srcSite) : null;
+            if (have < need) { fail(`จำนวน ${label} ที่ปลายทางไม่พอ (มี ${have}, ต้องคืน ${need})`); continue; }
+            const sk = srcSite ? ((code ? findAsset(code, srcSite) : null) || (oi.key && oi.key !== dk && assets[oi.key] && String(assets[oi.key].site || '') === srcSite ? oi.key : null)) : null;
+            const back = { from: destSite, to: srcSite, when, by: by || '', docNo, qty: need, adjust: true };
             if (sk) {
+              curQty[dk] = have - need;
+              pushHist(dk, { ...back, note: removed ? 'ถอนออกจากใบส่งของ (แก้ไข)' : 'ปรับลด/คืนจากการแก้ไขใบส่งของ', splitOut: need });
               curQty[sk] = getQty(sk) + need;
-              pushHist(sk, { from: destSite, to: srcSite, when, by: by || '', note: 'คืนจำนวนจากการแก้ไขใบส่งของ', docNo, qty: need, adjust: true });
+              pushHist(sk, { ...back, note: removed ? 'รับคืนจากการถอนรายการในใบส่งของ' : 'คืนจำนวนจากการแก้ไขใบส่งของ' });
+            } else if (srcSite && have === need) {
+              // ย้ายมาทั้งก้อน และต้นทางไม่มีรายการเดิมเหลือ → ย้าย record กลับต้นทางทั้งก้อน ไม่ทิ้งรายการจำนวน 0 ไว้ปลายทาง
+              siteSet[dk] = { site: srcSite, subSite: oi.fromSubSite || '' };
+              pushHist(dk, { ...back, fromSubSite: (assets[dk] || {}).subSite || '', toSubSite: oi.fromSubSite || '', note: removed ? 'ถอนออกจากใบส่งของ (แก้ไข) — ย้ายกลับต้นทาง' : 'คืนต้นทางทั้งหมดจากการแก้ไขใบส่งของ' });
             } else if (srcSite) {
-              const base = assets[dk] ? assets[dk] : { assetCode: code, name: ni.name || '', unit: ni.unit || '' };
+              curQty[dk] = have - need;
+              pushHist(dk, { ...back, note: removed ? 'ถอนออกจากใบส่งของ (แก้ไข)' : 'ปรับลด/คืนจากการแก้ไขใบส่งของ', splitOut: need });
               const nk = _assetDb.ref('/assets').push().key;
-              newAssets[nk] = { ...base, quantity: need, site: srcSite, updatedAt: when, transferHistory: [{ from: destSite, to: srcSite, when, by: by || '', note: 'คืนจากการแก้ไขใบส่งของ', docNo, qty: need, adjust: true }] };
+              newAssets[nk] = { ...assets[dk], quantity: need, site: srcSite, subSite: oi.fromSubSite || '', updatedAt: when,
+                transferHistory: [{ ...back, note: removed ? 'คืนจากการถอนรายการในใบส่งของ' : 'คืนจากการแก้ไขใบส่งของ' }] };
             } else {
-              warnings.push(`${code}: ไม่ทราบโครงการต้นทาง จึงลดปลายทางโดยไม่คืนต้นทาง`);
+              curQty[dk] = have - need;
+              pushHist(dk, { ...back, note: 'ปรับลดจากการแก้ไขใบส่งของ', splitOut: need });
+              warnings.push(`${label}: ไม่ทราบโครงการต้นทาง จึงลดปลายทางโดยไม่คืนต้นทาง`);
             }
           }
+        }
+        Object.keys(siteSet).forEach((k) => {
+          updates['/assets/' + k + '/site'] = siteSet[k].site;
+          updates['/assets/' + k + '/subSite'] = siteSet[k].subSite;
+          updates['/assets/' + k + '/updatedAt'] = when;
         });
 
         Object.keys(curQty).forEach((k) => {
@@ -2086,13 +2187,25 @@ async function api(action, payload = {}) {
 
       const clean = { ...(patch || {}) };
       delete clean.key; delete clean.when;
-      if (Array.isArray(clean.items)) clean.items = clean.items.map(x => (x && x.kind === 'machine') ? { ...x, quantity: 1 } : x);
+      if (Array.isArray(clean.items)) clean.items = clean.items.filter(Boolean).map(x => {
+        const { _orig, _new, _max, ...it } = x;               // ตัดฟิลด์ช่วยจับคู่ของหน้าแก้ไขทิ้ง ไม่เก็บลงเอกสาร
+        Object.keys(it).forEach(k => { if (it[k] === undefined) delete it[k]; });
+        return it.kind === 'machine' ? { ...it, quantity: 1 } : it;
+      });
+      if (Array.isArray(clean.items) && !clean.items.length) throw new Error('ใบส่งของต้องมีอย่างน้อย 1 รายการ · ถ้าไม่ใช้แล้วให้ "ยกเลิก" ใบส่งของแทน');
       clean.updatedAt = when;
       clean.updatedBy = by || '';
       Object.keys(clean).forEach((kk) => { updates['/deliveryOrders/' + key + '/' + kk] = clean[kk]; });
 
-      await _assetDb.ref().update(updates);
-      return { ok: true, warnings };
+      // ย้ายเครื่องจักรก่อน แล้วค่อยเขียนทะเบียนทรัพย์สิน/ใบส่งของ — ถ้าขั้นหลังไม่สำเร็จ ย้อนเครื่องจักรกลับ
+      if (Object.keys(mcUpdates).length) await _db.ref().update(mcUpdates);
+      try {
+        await _assetDb.ref().update(updates);
+      } catch (err) {
+        if (Object.keys(mcRevert).length) { try { await _db.ref().update(mcRevert); } catch (e2) {} }
+        throw err;
+      }
+      return { ok: true, warnings, items: clean.items, machines: machinesOut };
     }
 
     case 'updateRepairProblems': {
@@ -11192,7 +11305,11 @@ function DeliveryOrders({user}){
       receiverId: window.__SIG.resolve(patch.receiver, doc.receiver, doc.receiverId, user),
       approverId: patch.approver ? window.__SIG.resolve(patch.approver, doc.approver, doc.approverId, user) : "" };
     const res = await window.api("updateDeliveryOrder",{key:doc.key, patch, by:user.name, adjustStock:true});
-    const upd = rows.map(x=>x.key===doc.key?{...x,...patch}:x);
+    const upd = rows.map(x=>x.key===doc.key?{...x,...patch,items:(res&&res.items)||patch.items}:x);
+    // เครื่องจักรที่ถูกเพิ่ม/ถอนจากใบ — อัปเดตโครงการในแคชให้ทุกหน้าเห็นทันที
+    Object.entries((res&&res.machines)||{}).forEach(([id,mv])=>{
+      window.__DATA.machines = (window.__DATA.machines||[]).map(m=>String(m.id)===String(id)?{...m,...mv}:m);
+    });
     window.__DATA.deliveryOrders = upd; setRows(upd);
     window.__DATA.assetRegistry = null;   // ให้หน้าทะเบียนทรัพย์สินโหลดสต๊อกใหม่หลังปรับ
     setEdit(null);
@@ -11460,10 +11577,48 @@ function DeliveryOrderEdit({doc,onClose,onSave}){
     driverName: doc.driverName||"",
     note: doc.note||"",
   });
-  const [items,setItems] = React.useState(()=>(doc.items||[]).map(it=>({...it})));
+  // _orig = ตำแหน่งในใบเดิม ไว้ให้ระบบจับคู่ตอนปรับสต๊อก (ลบ/เพิ่ม/แก้จำนวน) · แถวใหม่ไม่มี _orig
+  const [items,setItems] = React.useState(()=>(doc.items||[]).map((it,i)=>({...it,_orig:i})));
   const [saving,setSaving] = React.useState(false);
   const set = (k,v)=>setF(prev=>({...prev,[k]:v}));
   const setItem = (i,k,v)=>setItems(prev=>prev.map((it,idx)=>idx===i?{...it,[k]:v}:it));
+  const removeItem = (i)=>setItems(prev=>prev.filter((_,idx)=>idx!==i));
+
+  // ── เพิ่มรายการ: จากทะเบียนทรัพย์สิน / ทะเบียนเครื่องจักร / รายการอื่น ๆ ที่ไม่อยู่ในทะเบียน ──
+  const dest = doc.toProject || "";
+  const [adder,setAdder] = React.useState("");          // "" | "asset" | "machine"
+  const [pickQ,setPickQ] = React.useState("");
+  const [assets,setAssets] = React.useState(()=>(window.__ASSETSYNC && window.__ASSETSYNC.assets) || window.__DATA.assetRegistry || null);
+  React.useEffect(()=>{
+    if(adder!=="asset" || assets) return;
+    window.api("loadAssetRegistry").then(list=>setAssets(list||[])).catch(e=>{ setAssets([]); Swal.fire({icon:"error",title:"โหลดทะเบียนทรัพย์สินไม่สำเร็จ",text:e.message}); });
+  },[adder]);
+  const usedKeys = new Set(items.map(it=>it.key).filter(Boolean));
+  const kw = pickQ.trim().toLowerCase();
+  const match = (vals)=>!kw || vals.some(v=>String(v||"").toLowerCase().includes(kw));
+  const assetChoices = adder!=="asset" || !assets ? [] : assets
+    .filter(a=>(Number(a.quantity)||0)>0 && String(a.site||"")!==dest && !usedKeys.has(a.key))
+    .filter(a=>match([a.assetCode,a.id,a.name,a.brand,a.model,a.serial,a.site,a.subSite]))
+    .sort((x,y)=>(String(y.site)===String(doc.fromProject))-(String(x.site)===String(doc.fromProject)) || String(x.assetCode||"").localeCompare(String(y.assetCode||""),"th"))
+    .slice(0,200);
+  const machineChoices = adder!=="machine" ? [] : (window.__DATA.machines||[])
+    .filter(m=>String(m.project||"")!==dest && !usedKeys.has("MC:"+m.id))
+    .filter(m=>match([m.code,m.name,m.brand,m.model,m.serial,m.project]))
+    .sort((x,y)=>(String(y.project)===String(doc.fromProject))-(String(x.project)===String(doc.fromProject)) || String(x.code||"").localeCompare(String(y.code||""),"th"))
+    .slice(0,200);
+  const addAsset = (key)=>{
+    const a = (assets||[]).find(x=>x.key===key); if(!a) return;
+    setItems(prev=>[...prev,{key:a.key,assetCode:a.assetCode||a.id||"",name:a.name||"",brand:a.brand||"",model:a.model||"",serial:a.serial||"",
+      unit:a.unit||"",quantity:Number(a.quantity)||1,from:a.site||"",fromSubSite:a.subSite||"",_new:true,_max:Number(a.quantity)||0}]);
+    setAdder(""); setPickQ("");
+  };
+  const addMachine = (id)=>{
+    const m = (window.__DATA.machines||[]).find(x=>String(x.id)===String(id)); if(!m) return;
+    setItems(prev=>[...prev,{key:"MC:"+m.id,kind:"machine",machineId:m.id,assetCode:m.code||"",name:m.name||"",brand:m.brand||"",model:m.model||"",serial:m.serial||"",
+      unit:"เครื่อง",quantity:1,from:m.project||"",fromSubSite:m.subSite||"",_new:true}]);
+    setAdder(""); setPickQ("");
+  };
+  const addCustom = ()=>setItems(prev=>[...prev,{key:"",kind:"custom",assetCode:"",name:"",unit:"",quantity:1,from:doc.fromProject||"",fromSubSite:doc.fromSubSite||"",_new:true}]);
 
   const submit = async () => {
     if(!String(f.docNo||"").trim()){ Swal.fire({icon:"warning",title:"กรุณากรอกเลขที่ใบส่งของ"}); return; }
@@ -11480,14 +11635,34 @@ function DeliveryOrderEdit({doc,onClose,onSave}){
       vehiclePlate: f.vehiclePlate,
       driverName: f.driverName,
       note: f.note,
-      items: items.map(it=>({...it, name: it.name, quantity: Number(it.quantity)||0, unit: it.unit||""})),
+      items: items.map(it=>{ const {_max, ...rest} = it; return {...rest, name: it.name, quantity: Number(it.quantity)||0, unit: it.unit||""}; }),
     };
-    const changedQty = (doc.items||[]).some((oi,i)=>(Number(oi.quantity)||0)!==(Number((items[i]||{}).quantity)||0));
-    if(changedQty){
+    if(!items.length){ Swal.fire({icon:"warning",title:"ใบส่งของต้องมีอย่างน้อย 1 รายการ",text:"ถ้าไม่ใช้ใบนี้แล้ว ให้กด \"ยกเลิก\" ใบส่งของแทน"}); return; }
+    const bad = items.find(it=>it._new && it.kind==="custom" && !String(it.name||"").trim());
+    if(bad){ Swal.fire({icon:"warning",title:"กรุณาใส่ชื่อรายการอื่น ๆ ที่เพิ่มใหม่"}); return; }
+    const badQty = items.find(it=>it._new && it.kind!=="machine" && !((Number(it.quantity)||0)>0));
+    if(badQty){ Swal.fire({icon:"warning",title:"จำนวนต้องมากกว่า 0",text:badQty.name||badQty.assetCode||""}); return; }
+    const over = items.find(it=>it._new && it._max && (Number(it.quantity)||0)>it._max);
+    if(over){ Swal.fire({icon:"warning",title:"จำนวนเกินที่มีในต้นทาง",text:`${over.name||over.assetCode}: มี ${over._max} ${over.unit||""} ที่ ${window.projectShort(over.from)}`}); return; }
+    // สรุปผลกับทะเบียน ให้ยืนยันก่อนบันทึก
+    const old = doc.items||[];
+    const kept = new Set(items.map(it=>it._orig).filter(x=>typeof x==="number"));
+    const lbl = (it)=>`${it.assetCode?`[${it.assetCode}] `:""}${it.name||"(ไม่มีชื่อ)"}`;
+    const esc = (v)=>String(v==null?"":v).replace(/&/g,"&amp;").replace(/</g,"&lt;");
+    const removedRows = old.filter((_,i)=>!kept.has(i));
+    const addedRows = items.filter(it=>it._new);
+    const qtyRows = items.filter(it=>typeof it._orig==="number" && it.kind!=="machine" && (Number(it.quantity)||0)!==(Number((old[it._orig]||{}).quantity)||0));
+    const effect = (it)=> it.kind==="custom" ? "แก้บนเอกสารอย่างเดียว" : it.kind==="machine" ? "ย้ายเครื่อง" : "ย้ายสต๊อก";
+    const lines = [
+      ...removedRows.map(it=>`<div>➖ ถอน ${esc(lbl(it))} ${esc(it.quantity)} ${esc(it.unit||"")} <span style="color:#64748B">— ${it.kind==="custom"?"ลบจากเอกสารอย่างเดียว":`คืนกลับ ${esc(window.projectShort(it.from||"-"))}`}</span></div>`),
+      ...addedRows.map(it=>`<div>➕ เพิ่ม ${esc(lbl(it))} ${esc(it.quantity)} ${esc(it.unit||"")} <span style="color:#64748B">— ${it.kind==="custom"?"เพิ่มบนเอกสารอย่างเดียว":`${effect(it)}จาก ${esc(window.projectShort(it.from||"-"))}`}</span></div>`),
+      ...qtyRows.map(it=>`<div>✏️ ${esc(lbl(it))}: ${esc((old[it._orig]||{}).quantity)} → ${esc(it.quantity)} ${esc(it.unit||"")}${it.kind==="custom"?' <span style="color:#64748B">— แก้บนเอกสารอย่างเดียว</span>':""}</div>`),
+    ];
+    if(lines.length){
       const { isConfirmed } = await Swal.fire({
-        title:"ยืนยันปรับสต๊อกตามจำนวนใหม่?",
-        text:"ระบบจะย้ายส่วนต่างของจำนวนระหว่างโครงการต้นทางและปลายทางให้ตรงกับใบส่งของ",
-        icon:"question", showCancelButton:true, confirmButtonText:"ใช่, บันทึกและปรับสต๊อก", cancelButtonText:"ยกเลิก", confirmButtonColor:"#1E40AF"
+        title:"ยืนยันแก้รายการและปรับทะเบียน?",
+        html:`<div style="text-align:left;font-size:13.5px;line-height:1.7">${lines.join("")}</div><div style="font-size:12px;color:#64748B;margin-top:10px">ปลายทาง: ${esc(window.projectShort(dest)||"-")} · บันทึกลงประวัติการย้ายของแต่ละรายการ</div>`,
+        icon:"question", showCancelButton:true, confirmButtonText:"ใช่, บันทึกและปรับทะเบียน", cancelButtonText:"ยกเลิก", confirmButtonColor:"#1E40AF"
       });
       if(!isConfirmed) return;
     }
@@ -11531,23 +11706,67 @@ function DeliveryOrderEdit({doc,onClose,onSave}){
         <div className="form-field"><label>ชื่อพนักงานขับ</label><input value={f.driverName} onChange={e=>set("driverName",e.target.value)} /></div>
         <div className="form-field full"><label>หมายเหตุ</label><textarea className="inp" rows={2} value={f.note} onChange={e=>set("note",e.target.value)} /></div>
       </div>
-      <div style={{marginTop:16,fontWeight:500,fontSize:14,display:"flex",alignItems:"center",gap:8}}>
+      <div style={{marginTop:16,fontWeight:500,fontSize:14,display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
         <i className="fa-solid fa-boxes-stacked" style={{color:"var(--primary)"}}></i>รายการในใบส่งของ ({items.length})
+        <div style={{flex:1}}></div>
+        <button type="button" className={`btn btn-sm ${adder==="asset"?"btn-primary":"btn-ghost"}`} onClick={()=>{ setAdder(a=>a==="asset"?"":"asset"); setPickQ(""); }}><i className="fa-solid fa-plus"></i> ทรัพย์สิน</button>
+        <button type="button" className={`btn btn-sm ${adder==="machine"?"btn-primary":"btn-ghost"}`} onClick={()=>{ setAdder(a=>a==="machine"?"":"machine"); setPickQ(""); }}><i className="fa-solid fa-plus"></i> เครื่องจักร</button>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={addCustom}><i className="fa-solid fa-plus"></i> รายการอื่น ๆ</button>
       </div>
-      <div className="hint" style={{margin:"4px 0 10px",color:"#B45309"}}><i className="fa-solid fa-triangle-exclamation" style={{marginRight:5}}></i>การแก้ "จำนวน" จะปรับสต๊อกทรัพย์สินตามส่วนต่าง (ย้ายเพิ่ม/คืนระหว่างต้นทาง-ปลายทาง) และบันทึกลงประวัติการย้าย · จับคู่ด้วยรหัสทรัพย์สิน รายการที่ไม่มีรหัสจะปรับสต๊อกให้ไม่ได้</div>
+      <div className="hint" style={{margin:"4px 0 10px",color:"#B45309"}}><i className="fa-solid fa-triangle-exclamation" style={{marginRight:5}}></i>แก้ "จำนวน" = ย้ายส่วนต่างระหว่างต้นทาง-ปลายทาง · <b>ลบแถว</b> = คืนกลับต้นทาง · <b>เพิ่มแถว</b> = ย้ายจากที่อยู่ปัจจุบันไปปลายทาง · ทุกครั้งบันทึกลงประวัติการย้าย · "รายการอื่น ๆ" แก้บนเอกสารอย่างเดียว ไม่กระทบทะเบียน</div>
+      {adder && (
+        <div style={{border:"1px solid var(--line)",borderRadius:10,padding:10,marginBottom:10,background:"#FAFBFC",display:"grid",gap:8}}>
+          <div style={{display:"flex",gap:8,alignItems:"center"}}>
+            <i className={`fa-solid ${adder==="asset"?"fa-boxes-stacked":"fa-truck-front"}`} style={{color:"var(--primary)"}}></i>
+            <input className="inp" autoFocus value={pickQ} onChange={e=>setPickQ(e.target.value)} placeholder={adder==="asset"?"ค้นหาทรัพย์สิน: รหัส / ชื่อ / ยี่ห้อ / โครงการ...":"ค้นหาเครื่องจักร: รหัส / ชื่อ / ยี่ห้อ / โครงการ..."} style={{flex:1}}/>
+            <button type="button" className="ia" title="ปิด" onClick={()=>{ setAdder(""); setPickQ(""); }}><i className="fa-solid fa-xmark"></i></button>
+          </div>
+          {adder==="asset" && !assets ? (
+            <div style={{display:"flex",alignItems:"center",gap:8,color:"var(--muted)",fontSize:13}}><div className="spinner" style={{width:15,height:15,borderWidth:2}}></div>กำลังโหลดทะเบียนทรัพย์สิน...</div>
+          ) : (
+            <div style={{maxHeight:220,overflowY:"auto",display:"grid",gap:4}}>
+              {(adder==="asset"?assetChoices:machineChoices).length===0 && <div style={{fontSize:13,color:"var(--muted)",padding:6}}>ไม่พบรายการ (ไม่แสดงของที่อยู่ปลายทางแล้ว หรือมีในใบนี้แล้ว)</div>}
+              {adder==="asset" && assetChoices.map(a=>(
+                <button type="button" key={a.key} onClick={()=>addAsset(a.key)} style={{display:"flex",alignItems:"center",gap:8,padding:"7px 10px",border:"1px solid var(--line-soft)",borderRadius:8,background:"#fff",cursor:"pointer",textAlign:"left",fontFamily:"inherit",fontSize:13}}>
+                  <span className="mono" style={{color:"var(--primary)",minWidth:70}}>{a.assetCode||a.id||"—"}</span>
+                  <span style={{flex:1,minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.name||"(ไม่มีชื่อ)"}{a.brand?` · ${a.brand}`:""}</span>
+                  <span style={{fontSize:12,color:"var(--muted)",whiteSpace:"nowrap"}}>{window.projectShort(a.site)} · มี {a.quantity} {a.unit||""}</span>
+                </button>
+              ))}
+              {adder==="machine" && machineChoices.map(m=>(
+                <button type="button" key={m.id} onClick={()=>addMachine(m.id)} style={{display:"flex",alignItems:"center",gap:8,padding:"7px 10px",border:"1px solid var(--line-soft)",borderRadius:8,background:"#fff",cursor:"pointer",textAlign:"left",fontFamily:"inherit",fontSize:13}}>
+                  <span className="mono" style={{color:"var(--primary)",minWidth:70}}>{m.code||"—"}</span>
+                  <span style={{flex:1,minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{m.name||""}{m.brand?` · ${m.brand}`:""}{m.model?` ${m.model}`:""}</span>
+                  <span style={{fontSize:12,color:"var(--muted)",whiteSpace:"nowrap"}}>{window.projectShort(m.project)||"ไม่ระบุโครงการ"}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       <div className="table-wrap">
         <table className="data" style={{fontSize:13}}>
-          <thead><tr><th>รหัส</th><th>รายการ</th><th style={{width:110}}>จำนวน</th><th style={{width:110}}>หน่วย</th></tr></thead>
+          <thead><tr><th>รหัส</th><th>รายการ</th><th style={{width:110}}>จำนวน</th><th style={{width:110}}>หน่วย</th><th style={{width:44}}></th></tr></thead>
           <tbody>
             {items.map((it,i)=>(
-              <tr key={i}>
-                <td style={{whiteSpace:"nowrap"}}>{it.assetCode ? <span className="ticket-id">{it.assetCode}</span> : <span style={{color:"var(--muted)",fontSize:12}}>ไม่มีรหัส</span>}</td>
-                <td><input className="inp" value={it.name||""} onChange={e=>setItem(i,"name",e.target.value)} /></td>
-                <td><input className="inp" type="number" min="0" value={it.quantity} onChange={e=>setItem(i,"quantity",e.target.value)} disabled={it.kind==="machine"} title={it.kind==="machine"?"เครื่องจักรย้ายทั้งคัน แก้จำนวนไม่ได้":undefined} /></td>
+              <tr key={it._new?("n"+i+(it.key||"")):("o"+it._orig)} style={it._new?{background:"#F0FDF4"}:undefined}>
+                <td style={{whiteSpace:"nowrap"}}>
+                  {it._new && it.kind==="custom"
+                    ? <input className="inp" value={it.assetCode||""} onChange={e=>setItem(i,"assetCode",e.target.value)} placeholder="รหัส (ถ้ามี)" style={{width:100}}/>
+                    : it.assetCode ? <span className="ticket-id">{it.assetCode}</span> : <span style={{color:"var(--muted)",fontSize:12}}>ไม่มีรหัส</span>}
+                  {it._new && <div style={{fontSize:11,color:"#15803D",marginTop:3}}>+ เพิ่มใหม่{it.kind!=="custom" && it.from ? ` · จาก ${window.projectShort(it.from)}` : ""}</div>}
+                  {it.kind==="machine" && !it._new && <div style={{fontSize:11,color:"var(--muted)",marginTop:3}}>เครื่องจักร</div>}
+                </td>
+                <td><input className="inp" value={it.name||""} onChange={e=>setItem(i,"name",e.target.value)} placeholder={it.kind==="custom"?"ชื่อรายการ เช่น อะไหล่ ชิ้นส่วน":undefined} /></td>
+                <td>
+                  <input className="inp" type="number" min="0" max={it._max||undefined} value={it.quantity} onChange={e=>setItem(i,"quantity",e.target.value)} disabled={it.kind==="machine"} title={it.kind==="machine"?"เครื่องจักรย้ายทั้งคัน แก้จำนวนไม่ได้":undefined} />
+                  {it._new && it._max>0 && <div style={{fontSize:11,color:"var(--muted)",marginTop:3}}>มี {it._max} ที่ต้นทาง</div>}
+                </td>
                 <td><input className="inp" value={it.unit||""} onChange={e=>setItem(i,"unit",e.target.value)} placeholder="เช่น ชิ้น" /></td>
+                <td><button type="button" className="ia danger" title={it._new?"เอาแถวนี้ออก":(it.kind==="custom"?"ลบรายการนี้ออกจากเอกสาร":"ถอนรายการนี้ออก — คืนกลับต้นทาง")} onClick={()=>removeItem(i)}><i className="fa-solid fa-trash"></i></button></td>
               </tr>
             ))}
-            {items.length===0 && (<tr><td colSpan="4"><div className="empty" style={{padding:20}}><div className="t" style={{fontSize:13}}>ไม่มีรายการ</div></div></td></tr>)}
+            {items.length===0 && (<tr><td colSpan="5"><div className="empty" style={{padding:20}}><div className="t" style={{fontSize:13}}>ไม่มีรายการ · กดปุ่มเพิ่มด้านบน</div></div></td></tr>)}
           </tbody>
         </table>
       </div>
@@ -12687,6 +12906,8 @@ window.SpareParts = SpareParts;
 function RepairBacklog({user}){
   const [q,setQ] = React.useState("");
   const [proj,setProj] = React.useState("");
+  const [sub,setSub] = React.useState("");            // ไซต์งานย่อย (เลือกได้เมื่อเลือกโครงการ)
+  const subOf = (r,g)=> r.subSite || (g && g.subSite) || "";   // ใบที่ไม่ได้ระบุไซต์ ใช้ไซต์ปัจจุบันของเครื่อง
   const [st,setSt] = React.useState("");
   const [sort,setSort] = React.useState("count");      // count | oldest | code
   const [closed,setClosed] = React.useState({});       // การ์ดที่ย่อไว้
@@ -12716,6 +12937,7 @@ function RepairBacklog({user}){
           sub: m ? [m.brand,m.model].filter(Boolean).join(" ") : [ai.brand,ai.model].filter(Boolean).join(" "),
           serial: m ? (m.serial||"") : (ai.serial||""),
           project: m ? (m.project||"") : "",
+          subSite: m ? (m.subSite||"") : (ai.subSite||""),
           driver: m ? (m.driverName||"") : "",
           repairs: [],
         });
@@ -12724,7 +12946,8 @@ function RepairBacklog({user}){
     });
     return [...map.values()].map(g=>{
       g.repairs.sort((a,b)=>new Date(a.createdAt)-new Date(b.createdAt));   // ใบเก่าสุดขึ้นก่อน
-      g.project = g.project || (g.repairs[g.repairs.length-1]||{}).project || "";
+      const last = g.repairs[g.repairs.length-1]||{};
+      if(!g.project){ g.project = last.project || ""; g.subSite = g.subSite || last.subSite || ""; }
       g.oldest = g.repairs.length ? daysOf(g.repairs[0].createdAt) : 0;
       g.openProblems = g.repairs.reduce((s,r)=>s+window.getProblems(r).filter(p=>p.status!=="done" && p.status!=="cancel").length,0);
       g.cost = g.repairs.reduce((s,r)=>s+(Number(r.cost)||0),0);
@@ -12736,12 +12959,12 @@ function RepairBacklog({user}){
   const shown = groups
     .map(g=>{
       // กรองใบงานในการ์ด ตามโครงการ / สถานะ
-      const repairs = g.repairs.filter(r=>(!proj || r.project===proj) && (!st || r.status===st));
+      const repairs = g.repairs.filter(r=>(!proj || r.project===proj) && (!sub || subOf(r,g)===sub) && (!st || r.status===st));
       return repairs.length===g.repairs.length ? g : {...g, repairs};
     })
     .filter(g=>g.repairs.length)
-    .filter(g=>!kw || [g.code,g.name,g.sub,g.serial,g.project,g.driver].some(v=>String(v||"").toLowerCase().includes(kw))
-      || g.repairs.some(r=>[r.running,r.reporterName,(window.getUser(r.assignedId)||{}).name,...window.getProblems(r).map(p=>p.text)].some(v=>String(v||"").toLowerCase().includes(kw))))
+    .filter(g=>!kw || [g.code,g.name,g.sub,g.serial,g.project,g.subSite,g.driver].some(v=>String(v||"").toLowerCase().includes(kw))
+      || g.repairs.some(r=>[r.running,r.reporterName,r.subSite,(window.getUser(r.assignedId)||{}).name,...window.getProblems(r).map(p=>p.text)].some(v=>String(v||"").toLowerCase().includes(kw))))
     .sort((a,b)=>{
       if(a.none!==b.none) return a.none ? 1 : -1;            // ไม่ระบุเครื่องจักรไว้ท้ายสุด
       if(sort==="oldest") return b.oldest-a.oldest || b.repairs.length-a.repairs.length;
@@ -12764,7 +12987,7 @@ function RepairBacklog({user}){
       const data = [];
       shown.forEach(g=>g.repairs.forEach((r,i)=>data.push({
         "รหัสเครื่อง/ทรัพย์สิน": g.none ? "ไม่ระบุ" : g.code,
-        "ชื่อ": g.name, "ยี่ห้อ/รุ่น": g.sub, "โครงการ": r.project||g.project,
+        "ชื่อ": g.name, "ยี่ห้อ/รุ่น": g.sub, "โครงการ": r.project||g.project, "ไซต์งานย่อย": subOf(r,g),
         "ใบค้างของคันนี้": i===0 ? g.repairs.length : "",
         "เลขที่ใบแจ้งซ่อม": r.running||r.id,
         "วันที่แจ้ง": window.__DATA.fmtDate(r.createdAt),
@@ -12776,7 +12999,7 @@ function RepairBacklog({user}){
         "ค่าใช้จ่าย": Number(r.cost)||0,
       })));
       const ws = XLSX.utils.json_to_sheet(data);
-      ws["!cols"] = [14,24,18,24,10,22,12,9,14,50,16,16,12].map(w=>({wch:w}));
+      ws["!cols"] = [14,24,18,24,14,10,22,12,9,14,50,16,16,12].map(w=>({wch:w}));
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, "ซ่อมค้างแต่ละคัน");
       const d = new Date();
@@ -12792,7 +13015,7 @@ function RepairBacklog({user}){
     if(!w){ Swal.fire({icon:"warning",title:"เปิดหน้าต่างพิมพ์ไม่ได้",text:"กรุณาอนุญาต popup ของเบราว์เซอร์"}); return; }
     const esc = (v)=>String(v==null?"":v).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
     const dt = (v)=> window.fmtDateTH ? window.fmtDateTH(v) : window.__DATA.fmtDate(v);
-    const filt = [proj?`โครงการ: ${window.projectShort(proj)}`:"ทุกโครงการ", st?`สถานะ: ${window.getStatus(st).label}`:"", kw?`ค้นหา: ${q.trim()}`:""].filter(Boolean).join(" · ");
+    const filt = [proj?`โครงการ: ${window.projectShort(proj)}${sub?` · ไซต์ ${sub}`:""}`:"ทุกโครงการ", st?`สถานะ: ${window.getStatus(st).label}`:"", kw?`ค้นหา: ${q.trim()}`:""].filter(Boolean).join(" · ");
     const cards = shown.map(g=>{
       const rows = g.repairs.map((r,i)=>{
         const probs = window.getProblems(r).map((p,pi)=>{
@@ -12800,13 +13023,13 @@ function RepairBacklog({user}){
           return `<div class="${fin?"fin":""}">${pi+1}. ${esc(p.text)}</div>`;
         }).join("");
         const tech = (window.getUser(r.assignedId)||{}).name || "";
-        return `<tr><td class="c">${i+1}</td><td><b class="mono">${esc(r.running||r.id)}</b><div class="sm">${esc(dt(r.createdAt))}</div></td><td>${probs}</td>`
+        return `<tr><td class="c">${i+1}</td><td><b class="mono">${esc(r.running||r.id)}</b><div class="sm">${esc(dt(r.createdAt))}${r.subSite && r.subSite!==g.subSite ? ` · ${esc(r.subSite)}` : ""}</div></td><td>${probs}</td>`
           + `<td>${esc(window.getStatus(r.status).label)}${tech?`<div class="sm">${esc(tech)}</div>`:""}</td><td class="r">${daysOf(r.createdAt)} วัน</td></tr>`;
       }).join("");
       const blanks = Array.from({length:BLANK_ROWS}).map(()=>`<tr class="blank"><td></td><td></td><td></td><td></td><td></td></tr>`).join("");
       const head = g.none ? "ไม่ระบุเครื่องจักร" : `<span class="mono">${esc(g.code)}</span> ${esc(g.name)}`;
-      const sub = [g.sub, g.serial?`S/N ${g.serial}`:"", g.project?window.projectShort(g.project):"", g.driver].filter(Boolean).map(esc).join(" · ");
-      return `<div class="card"><div class="hd"><div><div class="ttl">${head}</div>${sub?`<div class="sm">${sub}</div>`:""}</div>`
+      const subLine = [g.sub, g.serial?`S/N ${g.serial}`:"", g.project?window.projectShort(g.project):"", g.subSite?`ไซต์ ${g.subSite}`:"", g.driver].filter(Boolean).map(esc).join(" · ");
+      return `<div class="card"><div class="hd"><div><div class="ttl">${head}</div>${subLine?`<div class="sm">${subLine}</div>`:""}</div>`
         + `<div class="tags">ค้าง ${g.repairs.length} ใบ · อาการค้าง ${g.openProblems} · นานสุด ${g.oldest} วัน</div></div>`
         + `<table><colgroup><col style="width:6%"><col style="width:24%"><col style="width:44%"><col style="width:17%"><col style="width:9%"></colgroup>`
         + `<thead><tr><th>#</th><th>เลขที่ / วันที่แจ้ง</th><th>อาการ/ปัญหา</th><th>สถานะ / ผู้รับผิดชอบ</th><th class="r">ค้าง</th></tr></thead>`
@@ -12860,10 +13083,20 @@ tr.blank td{height:7.5mm}
     <div className="card">
       <div className="filters" style={{flexWrap:"wrap"}}>
         <div className="search-input"><i className="fa-solid fa-magnifying-glass"></i><input placeholder="ค้นหา รหัส / ชื่อเครื่อง / เลขที่ใบงาน / อาการ / ผู้แจ้ง..." value={q} onChange={e=>setQ(e.target.value)}/></div>
-        <select value={proj} onChange={e=>setProj(e.target.value)} style={{padding:"9px 12px",border:"1px solid var(--line)",borderRadius:10,background:"#fff",fontFamily:"inherit"}}>
+        <select value={proj} onChange={e=>{ setProj(e.target.value); setSub(""); }} style={{padding:"9px 12px",border:"1px solid var(--line)",borderRadius:10,background:"#fff",fontFamily:"inherit"}}>
           <option value="">ทุกโครงการ</option>
           {projects.map(p=><option key={p} value={p}>{window.projectShort(p)}</option>)}
         </select>
+        {proj && (()=>{
+          // ไซต์ของโครงการ + ไซต์ที่มีอยู่จริงในใบงาน (เผื่อไซต์ที่ถูกลบออกจากโครงการไปแล้ว)
+          const sites = [...new Set([...(window.projectSites(proj)||[]), ...groups.flatMap(g=>g.repairs.filter(r=>r.project===proj).map(r=>subOf(r,g)))].filter(Boolean))];
+          return sites.length ? (
+            <select value={sub} onChange={e=>setSub(e.target.value)} style={{padding:"9px 12px",border:"1px solid var(--line)",borderRadius:10,background:"#fff",fontFamily:"inherit"}}>
+              <option value="">ทุกไซต์งานย่อย</option>
+              {sites.map(x=><option key={x} value={x}>{x}</option>)}
+            </select>
+          ) : null;
+        })()}
         <select value={st} onChange={e=>setSt(e.target.value)} style={{padding:"9px 12px",border:"1px solid var(--line)",borderRadius:10,background:"#fff",fontFamily:"inherit"}}>
           <option value="">ทุกสถานะที่ค้าง</option>
           {openStatuses.map(s=><option key={s.key} value={s.key}>{s.label}</option>)}
@@ -12908,6 +13141,7 @@ tr.blank td{height:7.5mm}
                       {g.sub && <span>{g.sub}</span>}
                       {g.serial && <span>S/N {g.serial}</span>}
                       {g.project && <span><i className="fa-solid fa-diagram-project" style={{marginRight:4}}></i>{window.projectShort(g.project)}</span>}
+                      {g.subSite && <span style={{fontWeight:500,color:"var(--primary)"}}><i className="fa-solid fa-sitemap" style={{marginRight:4}}></i>{g.subSite}</span>}
                       {g.driver && <span><i className="fa-solid fa-user" style={{marginRight:4}}></i>{g.driver}</span>}
                     </div>
                   </div>
@@ -12938,6 +13172,7 @@ tr.blank td{height:7.5mm}
                             <td style={td}>
                               <span className="ticket-id" style={{fontSize:11.5,whiteSpace:"nowrap"}}>{r.running||r.id}</span>
                               <div style={{fontSize:11.5,color:"var(--muted)",marginTop:3}}>{window.fmtDateTH ? window.fmtDateTH(r.createdAt) : window.__DATA.fmtDate(r.createdAt)}{(!g.project || r.project!==g.project) && r.project ? ` · ${window.projectShort(r.project)}` : ""}</div>
+                              {r.subSite && (r.subSite!==g.subSite || r.project!==g.project) && <div style={{fontSize:11.5,color:"var(--primary)",marginTop:2}}><i className="fa-solid fa-sitemap" style={{marginRight:4}}></i>{r.subSite}</div>}
                             </td>
                             <td style={td}>
                               <div style={{display:"grid",gap:3}}>
