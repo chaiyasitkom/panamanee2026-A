@@ -880,6 +880,21 @@ function _whoNow(by) {
   return { id: String(cur.id || ''), name: String(cur.name || '') };
 }
 
+// ใครเพิ่ม / ใครแก้ล่าสุด + เมื่อไร — ใส่ให้ทุกรายการที่บันทึกผ่านระบบ (ข้อมูลเก่าก่อนมีฟีเจอร์นี้จะไม่มี)
+function _stampNew(obj, by) {
+  const w = _whoNow(by), t = new Date().toISOString();
+  if (!obj.createdByName) { obj.createdById = w.id; obj.createdByName = w.name; }
+  if (!obj.createdAt) obj.createdAt = t;
+  obj.updatedById = w.id; obj.updatedByName = w.name; obj.updatedAt = t;
+  return obj;
+}
+function _stampEdit(obj, by) {
+  const w = _whoNow(by);
+  delete obj.createdById; delete obj.createdByName;            // ผู้เพิ่มเดิมห้ามถูกเขียนทับ
+  obj.updatedById = w.id; obj.updatedByName = w.name; obj.updatedAt = new Date().toISOString();
+  return obj;
+}
+
 function _cleanSnapshot(snap) {
   if (!snap || typeof snap !== 'object') return null;
   const fields = (Array.isArray(snap.fields) ? snap.fields : []).slice(0, 24)
@@ -925,6 +940,51 @@ async function _logDelete(entry) {
     await ref.set({ id: ref.key, when: new Date().toISOString(), ...entry });
   } catch (e) { /* บันทึก log ไม่สำเร็จ ไม่ควรทำให้การลบล้มเหลว */ }
 }
+
+// ===== ตำแหน่งในทะเบียนทรัพย์สิน vs ประวัติการย้ายล่าสุด =====
+// ข้อมูลที่ย้ายด้วยระบบรุ่นเก่า (หรือแก้ไซต์ปลายทางในใบส่งของภายหลัง) อาจมีประวัติว่า "ย้ายไป X · ไซต์ Y"
+// แต่ตัวรายการในทะเบียนยังไม่ได้เปลี่ยนตาม — ฟังก์ชันนี้หาว่าควรเป็นที่ไหน (null = ตรงแล้ว หรือไม่แน่ใจ ไม่แตะ)
+function _assetLocationFix(a){
+  if (!a) return null;
+  const hist = (Array.isArray(a.transferHistory) ? a.transferHistory : Object.values(a.transferHistory || {}))
+    .filter(t => t && t.to && !t.splitOut)                               // splitOut = ส่วนที่แยกออกไป ชิ้นนี้ยังอยู่ที่เดิม
+    .map((t, i) => ({ t, i, ts: Date.parse(t.when || '') || 0 }))
+    .sort((x, y) => (x.ts - y.ts) || (x.i - y.i));
+  const lastRec = hist[hist.length - 1];
+  if (!lastRec) return null;
+  const last = lastRec.t;
+  if (last.to === 'ไม่ระบุ') return null;
+  const site = String(last.to), subSite = String(last.toSubSite || '');
+  const curSite = String(a.site || ''), curSub = String(a.subSite || '');
+  if (curSite === site && curSub === subSite) return null;
+  const tEntry = Date.parse(last.recordedAt || last.when || '') || 0;
+  const tUpd = Date.parse(a.updatedAt || '') || 0;
+  const editedAfter = !!(tUpd && tEntry && tUpd > tEntry + 120000);    // มีคนแก้รายการเองหลังย้าย → เคารพค่าที่แก้
+  if (curSite !== site) {
+    // ย้ายโครงการ: ทำเฉพาะเมื่อรายการล่าสุดเป็นการย้ายทั้งก้อนชัดเจน (ข้อมูลรุ่นเก่า "ย้ายบางส่วน" แยกขาเข้า/ขาออกไม่ได้)
+    if (editedAfter || last.partial) return null;
+  } else {
+    if (curSub && editedAfter) return null;
+  }
+  return { site, subSite, fromSite: curSite, fromSubSite: curSub, docNo: last.docNo || '', when: last.when || '' };
+}
+window.assetLocationFix = _assetLocationFix;
+
+// การย้าย "เข้ามา" ครั้งล่าสุดของรายการนี้ (มาจากโครงการ/ไซต์ไหน เมื่อไร)
+// ข้ามแถวที่เป็นส่วนที่แยกออกไป (splitOut) · เลือกแถวล่าสุดที่ปลายทางตรงกับที่อยู่ปัจจุบันก่อน
+window.lastArrival = function(r){
+  if (!r) return null;
+  const hist = (Array.isArray(r.transferHistory) ? r.transferHistory : Object.values(r.transferHistory || {}))
+    .filter(t => t && t.to && !t.splitOut)
+    .map((t, i) => ({ t, i, ts: Date.parse(t.when || '') || 0 }))
+    .sort((x, y) => (x.ts - y.ts) || (x.i - y.i))
+    .map(x => x.t);
+  if (!hist.length) return null;
+  const here = hist.filter(t => String(t.to) === String(r.site || ''));
+  const t = (here.length ? here : hist)[(here.length ? here : hist).length - 1];
+  const from = t.from && t.from !== 'ไม่ระบุ' ? String(t.from) : '';
+  return { from, fromSubSite: String(t.fromSubSite || ''), when: t.when || '', docNo: t.docNo || '', qty: t.qty, partial: !!t.partial };
+};
 
 // ===== สำรองข้อมูลก่อนลบ → กู้คืนได้ =====
 // ทุกการลบ (Admin ลบเอง หรืออนุมัติคำขอลบ) เก็บสำเนาข้อมูลเดิมไว้ที่ /deleteBackups ก่อน แล้วค่อยลบจริง
@@ -1328,6 +1388,39 @@ async function api(action, payload = {}) {
       return { ...rec, ...patch, result };
     }
 
+    // ── รวมชื่อโครงการที่ไม่มีอยู่แล้ว (เช่น เปลี่ยนชื่อก่อนมีระบบอัปเดตตาม) เข้ากับโครงการที่มีอยู่ ──
+    case 'mergeProjectName': {
+      const by = payload.by || {};
+      if (!['Admin', 'Director', 'Officer'].includes(String(by.role || ''))) throw new Error('ไม่มีสิทธิ์รวมชื่อโครงการ');
+      const oldName = String(payload.oldName || ''), newName = String(payload.newName || '');
+      if (!oldName || !newName || oldName === newName) throw new Error('กรุณาเลือกโครงการปลายทาง');
+      const projs = Object.values(((await _db.ref('/projects').get()).val()) || {});
+      if (!projs.some(p => p && p.name === newName)) throw new Error('ไม่พบโครงการ ' + newName);
+      if (projs.some(p => p && p.name === oldName)) throw new Error(`"${oldName}" ยังเป็นโครงการที่มีอยู่ — ใช้การแก้ไขชื่อโครงการแทน`);
+      return await _cascadeProjectRename(oldName, newName);
+    }
+
+    // ── ทะเบียนทรัพย์สิน: อัปเดตตำแหน่งให้ตรงกับประวัติการย้ายล่าสุด ──────────────
+    case 'syncAssetLocations': {
+      const keys = Array.isArray(payload.keys) ? payload.keys.map(String) : null;
+      const by = payload.by || {};
+      const all = (await _assetDb.ref('/assets').get()).val() || {};
+      const when = new Date().toISOString();
+      const updates = {}, done = [];
+      Object.entries(all).forEach(([k, a]) => {
+        if (keys && !keys.includes(k)) return;
+        const fx = _assetLocationFix(a);                                 // คำนวณใหม่จากข้อมูลล่าสุดเสมอ ไม่เชื่อค่าที่หน้าเว็บส่งมา
+        if (!fx) return;
+        updates['/assets/' + k + '/site'] = fx.site;
+        updates['/assets/' + k + '/subSite'] = fx.subSite;
+        updates['/assets/' + k + '/locationSyncedAt'] = when;
+        updates['/assets/' + k + '/locationSyncedBy'] = String(by.name || '');
+        done.push({ key: k, ...fx });
+      });
+      await _applyUpdates(_assetDb, updates);
+      return { updated: done.length, items: done };
+    }
+
     // ── กู้คืนข้อมูลที่ถูกลบ ──────────────────────────────────────────────
     case 'listDeleteBackups': {
       const all = Object.values(((await _db.ref('/deleteBackups').get()).val()) || {}).filter(Boolean);
@@ -1508,8 +1601,11 @@ async function api(action, payload = {}) {
     case 'upsertWithdrawal': {
       const { key, doc } = payload;
       const cleanKey = String(key || doc.docNo || doc.id || Date.now()).replace(/[.#$/\[\]]/g, '-').replace(/\s+/g, '-');
-      await _db.ref('/withdrawals/' + cleanKey).update({ ...doc, updatedAt: new Date().toISOString() });
-      return { ...doc, key: cleanKey };
+      const prevW = (await _db.ref('/withdrawals/' + cleanKey).get()).val();
+      const data = { ...doc };
+      if (prevW) { _stampEdit(data, payload.by); delete data.createdAt; } else _stampNew(data, payload.by);
+      await _db.ref('/withdrawals/' + cleanKey).update(data);
+      return { ...(prevW || {}), ...data, key: cleanKey };
     }
 
     // ── สต๊อกหน้างาน (Consume) ──────────────────────────────────────────
@@ -1531,13 +1627,14 @@ async function api(action, payload = {}) {
       const now = new Date().toISOString();
       if (item.key) {
         const { key, qty, ...rest } = item;           // แก้ไขรายละเอียดเท่านั้น — ยอดคงเหลือเปลี่ยนผ่านการรับ/เบิกเท่านั้น
-        await _db.ref('/stockItems/' + key).update({ ...rest, updatedAt: now });
+        const upd = _stampEdit({ ...rest }, { id: byId, name: by }); delete upd.createdAt;
+        await _db.ref('/stockItems/' + key).update(upd);
         const snap = await _db.ref('/stockItems/' + key).get();
         return { item: { ...snap.val(), key }, move: null };
       }
       const ref = _db.ref('/stockItems').push();
       const qty0 = Math.max(0, Number(item.qty) || 0);
-      const rec = { ...item, qty: qty0, createdAt: now, updatedAt: now };
+      const rec = _stampNew({ ...item, qty: qty0, createdAt: now }, { id: byId, name: by });
       delete rec.key;
       await ref.set(rec);
       let move = null;
@@ -1595,14 +1692,15 @@ async function api(action, payload = {}) {
                      type, qty: type === 'adjust' ? balance - (Number(head.qty) || 0) : n, balance,
                      date: date || now.slice(0, 10), ref: docRef || '', receiver: receiver || '', purpose: purpose || '', note: note || '',
                      by: by || '', byId: byId || '', createdAt: now };
-      await Promise.all([mRef.set(move), itemRef.update({ updatedAt: now })]);
+      const w = _whoNow({ id: byId, name: by });
+      await Promise.all([mRef.set(move), itemRef.update({ updatedAt: now, updatedById: w.id, updatedByName: w.name })]);
       return { move: { ...move, key: mRef.key }, balance };
     }
 
     case 'createProject': {
       const { project } = payload;
       if (!project.id) project.id = await _nextId('projects', 'PJ', 3);
-      project.createdAt = new Date().toISOString();
+      _stampNew(project, payload.by);
       await _db.ref('/projects/' + project.id).set(project);
       return project;
     }
@@ -1610,6 +1708,7 @@ async function api(action, payload = {}) {
     case 'updateProject': {
       const { id, patch } = payload;
       const before = (await _db.ref('/projects/' + id).get()).val() || {};
+      _stampEdit(patch, payload.by); delete patch.createdAt;
       await _db.ref('/projects/' + id).update(patch);
       // เปลี่ยนชื่อโครงการ → ตามไปแก้ทุกรายการที่อ้างชื่อเดิม (ข้อมูลทั้งระบบเก็บชื่อเต็มโครงการเป็นตัวเชื่อม)
       const cascade = (patch && patch.name !== undefined && String(patch.name) !== String(before.name || ''))
@@ -1620,7 +1719,7 @@ async function api(action, payload = {}) {
     case 'createUser': {
       const { user } = payload;
       if (!user.id) user.id = await _nextId('users', 'U', 3);
-      user.createdAt = new Date().toISOString();
+      _stampNew(user, payload.by);
       await _db.ref('/users/' + user.id).set(user);
       const safe = { ...user };
       delete safe.password;
@@ -1631,6 +1730,7 @@ async function api(action, payload = {}) {
       const { id, patch } = payload;
       const update = { ...patch };
       if (!update.password) delete update.password;
+      _stampEdit(update, payload.by); delete update.createdAt;
       await _db.ref('/users/' + id).update(update);
       return { updated: true };
     }
@@ -1663,12 +1763,14 @@ async function api(action, payload = {}) {
     case 'createCategory': {
       const { cat } = payload;
       if (!cat.id) cat.id = await _nextId('categories', 'C', 2);
+      _stampNew(cat, payload.by);
       await _db.ref('/categories/' + cat.id).set(cat);
       return cat;
     }
 
     case 'updateCategory': {
       const { id, patch } = payload;
+      _stampEdit(patch, payload.by); delete patch.createdAt;
       await _db.ref('/categories/' + id).update(patch);
       return { updated: true };
     }
@@ -1685,10 +1787,28 @@ async function api(action, payload = {}) {
     }
 
     case 'updateMachine': {
-      const { id, patch } = payload;
+      const { id } = payload;
+      const patch = { ...(payload.patch || {}) };
+      // ฟอร์มส่งค่าตั้งต้นตอนเปิดฟอร์ม (base) มาด้วย → เขียนเฉพาะช่องที่ผู้ใช้แก้จริง
+      // กันข้อมูลเก่าในเครื่องทับของใหม่ เช่น ย้ายเครื่องผ่านใบส่งของไปแล้ว แต่อีกเครื่องเปิดฟอร์มค้างไว้แล้วกดบันทึก
+      const fromForm = !!payload.base;
+      if (fromForm) {
+        const same = (x, y) => JSON.stringify(x == null ? null : x) === JSON.stringify(y == null ? null : y);
+        Object.keys(patch).forEach(k => { if (same(patch[k], payload.base[k])) delete patch[k]; });
+        delete patch.transferHistory;              // ประวัติการย้ายเปลี่ยนได้ทางการย้าย/ใบส่งของเท่านั้น
+      }
+      // ย้ายโครงการ: ต่อท้ายประวัติจากข้อมูลล่าสุดในฐานข้อมูล (ไม่ใช้สำเนาในเครื่องที่อาจเก่า)
+      if (payload.appendTransfer) {
+        const fresh = (await _db.ref('/machines/' + id).get()).val() || {};
+        const arr = Array.isArray(fresh.transferHistory) ? fresh.transferHistory : Object.values(fresh.transferHistory || {});
+        patch.transferHistory = arr.concat([{ ...payload.appendTransfer, from: fresh.project || 'ไม่ระบุ', fromSubSite: fresh.subSite || '' }]);
+      }
+      if (!Object.keys(patch).length) {
+        return { updated: false, stamp: null, cascade: { total: 0, counts: {} }, machine: (await _db.ref('/machines/' + id).get()).val() };
+      }
       let stamp = null;
-      // แก้ข้อมูลเครื่องจากฟอร์ม (มีชื่อ/รหัสมาด้วย) = บันทึกว่าใครแก้ล่าสุด · ส่วนย้ายโครงการ/บันทึก PM ไม่นับ
-      if (patch && (patch.name !== undefined || patch.code !== undefined)) {
+      // แก้ข้อมูลเครื่องจากฟอร์ม = บันทึกว่าใครแก้ล่าสุด · ส่วนย้ายโครงการ/บันทึก PM ไม่นับ
+      if (fromForm || patch.name !== undefined || patch.code !== undefined) {
         const w = _whoNow(payload.by);
         stamp = { updatedById: w.id, updatedByName: w.name, updatedAt: new Date().toISOString() };
         Object.assign(patch, stamp);
@@ -1701,7 +1821,8 @@ async function api(action, payload = {}) {
       // รหัส/ชื่อ/ยี่ห้อ/รุ่น/Serial เปลี่ยน → แก้ใบแจ้งซ่อมและใบส่งของที่อ้างเครื่องนี้ด้วย
       const cascade = (before && descKeys.some(k => patch[k] !== undefined && String(patch[k] ?? '') !== String(before[k] ?? '')))
         ? await _cascadeMachine(id, before, { ...before, ...patch }) : { total: 0, counts: {} };
-      return { updated: true, stamp, cascade };
+      const machine = (await _db.ref('/machines/' + id).get()).val();   // ส่งข้อมูลล่าสุดกลับ ให้หน้าเว็บไม่ถือสำเนาเก่าต่อ
+      return { updated: true, stamp, cascade, machine, applied: Object.keys(patch) };
     }
 
     case 'uploadPJ2Document': {
@@ -1728,6 +1849,7 @@ async function api(action, payload = {}) {
       }
       repair.createdAt = repair.createdAt || new Date().toISOString();
       repair.updatedAt = new Date().toISOString();
+      { const w = _whoNow(); repair.createdById = repair.createdById || w.id; repair.createdByName = repair.createdByName || w.name; repair.updatedById = w.id; repair.updatedByName = w.name; }
       repair.status = repair.status || 'new';
       repair.photos = Array.isArray(repair.photos) ? repair.photos.filter(Boolean).slice(0, 5) : [];
       const tlKey = _db.ref('/repairs/' + repair.id + '/timeline').push().key;
@@ -1933,6 +2055,7 @@ async function api(action, payload = {}) {
         throw new Error('เลขที่ใบส่งของ ' + ((doc && doc.docNo) || docKey) + ' ถูกใช้ไปแล้ว (อาจมีคนออกใบพร้อมกัน) — กรุณาเลือกโครงการต้นทางใหม่เพื่อออกเลขถัดไป แล้วบันทึกอีกครั้ง');
       }
       const record = { ...(doc || {}), key: docKey, toProject, toSubSite: dstSubSite, note: note || '', by: by || '', when, items };
+      { const w = _whoNow(by); record.createdById = w.id; record.createdByName = w.name; record.createdAt = when; }
       updates['/deliveryOrders/' + docKey] = record;
       // ย้ายเครื่องจักร (ฐานข้อมูลหลัก) ก่อน แล้วค่อยเขียนใบส่งของ — ถ้าเขียนใบส่งของไม่สำเร็จ ย้อนเครื่องจักรกลับ
       if (Object.keys(mcUpdates).length) await _db.ref().update(mcUpdates);
@@ -2092,6 +2215,7 @@ async function api(action, payload = {}) {
         cancelledAt: when,
         cancelledBy: by || '',
         cancelReason: reason || '',
+        updatedAt: when, updatedById: _whoNow(by).id, updatedByName: _whoNow(by).name,
         stockRestored: !!restoreStock,
       };
       Object.keys(mark).forEach((kk) => { updates['/deliveryOrders/' + key + '/' + kk] = mark[kk]; });
@@ -2322,6 +2446,7 @@ async function api(action, payload = {}) {
       if (Array.isArray(clean.items) && !clean.items.length) throw new Error('ใบส่งของต้องมีอย่างน้อย 1 รายการ · ถ้าไม่ใช้แล้วให้ "ยกเลิก" ใบส่งของแทน');
       clean.updatedAt = when;
       clean.updatedBy = by || '';
+      { const w = _whoNow(by); clean.updatedById = w.id; clean.updatedByName = w.name; }
       Object.keys(clean).forEach((kk) => { updates['/deliveryOrders/' + key + '/' + kk] = clean[kk]; });
 
       // ย้ายเครื่องจักรก่อน แล้วค่อยเขียนทะเบียนทรัพย์สิน/ใบส่งของ — ถ้าขั้นหลังไม่สำเร็จ ย้อนเครื่องจักรกลับ
@@ -2341,6 +2466,7 @@ async function api(action, payload = {}) {
       const upd = {
         problems: problems || [],
         updatedAt: new Date().toISOString(),
+        updatedById: _whoNow(by).id, updatedByName: _whoNow(by).name,
         ['timeline/' + tlKey]: { id: tlKey, status: status || '', when: new Date().toISOString(), by: by || '', note: note || 'ปรับสถานะรายการอาการ' },
       };
       if (status !== undefined) upd.status = status;
@@ -2352,7 +2478,8 @@ async function api(action, payload = {}) {
       const { id, patch, by, note } = payload;
       const clean = { ...patch };
       clean.updatedAt = new Date().toISOString();
-      delete clean.id; delete clean.running; delete clean.timeline;
+      { const w = _whoNow(by); clean.updatedById = w.id; clean.updatedByName = w.name; }
+      delete clean.id; delete clean.running; delete clean.timeline; delete clean.createdById; delete clean.createdByName;
       const tlKey = _db.ref('/repairs/' + id + '/timeline').push().key;
       clean['timeline/' + tlKey] = {
         id: tlKey, status: clean.status || '', when: new Date().toISOString(), by: by || '', note: note || 'แก้ไขข้อมูลโดย Admin'
@@ -2367,6 +2494,7 @@ async function api(action, payload = {}) {
       const clean = {};
       ALLOW.forEach(k => { if (extraPatch && extraPatch[k] !== undefined) clean[k] = extraPatch[k]; });
       clean.updatedAt = new Date().toISOString();
+      { const w = _whoNow(by); clean.updatedById = w.id; clean.updatedByName = w.name; }
       if (status !== undefined) clean.status = status;
       if (cost !== undefined) clean.cost = cost;
       const tlKey = _db.ref('/repairs/' + id + '/timeline').push().key;
@@ -2430,7 +2558,7 @@ const ACT_LABELS = {
   deleteProject:"ลบโครงการ", deleteUser:"ลบผู้ใช้งาน", deleteCategory:"ลบหมวดหมู่", deleteMachine:"ลบเครื่องจักร", deleteRepair:"ลบใบแจ้งซ่อม",
   deleteWithdrawal:"ลบใบขอเบิก", deleteAssetRegistry:"ลบทรัพย์สิน", deleteDeliveryOrder:"ลบใบส่งของ", deleteStockItem:"ลบรายการสต๊อก", deleteTransferEntry:"ลบประวัติการย้าย",
   saveGeneralRecord:"บันทึกข้อมูลทั่วไป", uploadGeneralFile:"อัปโหลดรูป/ไฟล์ข้อมูลทั่วไป", deleteGeneralRecord:"ลบข้อมูลทั่วไป",
-  requestDelete:"ส่งคำขออนุมัติลบ", restoreDeleted:"กู้คืนข้อมูลที่ถูกลบ", requestChange:"ส่งคำขออนุมัติแก้ไข", approveDelete:"อนุมัติคำขอ", rejectDelete:"ไม่อนุมัติคำขอ",
+  requestDelete:"ส่งคำขออนุมัติลบ", restoreDeleted:"กู้คืนข้อมูลที่ถูกลบ", syncAssetLocations:"อัปเดตตำแหน่งทรัพย์สินตามประวัติการย้าย", mergeProjectName:"รวมชื่อโครงการเก่าเข้าโครงการที่มีอยู่", requestChange:"ส่งคำขออนุมัติแก้ไข", approveDelete:"อนุมัติคำขอ", rejectDelete:"ไม่อนุมัติคำขอ",
 };
 const ACT_SKIP = /^(load|get|list|bootstrap|login|logUnlock|verifyPassword|logActivity)/;
 const ACT_KIND = (a) => /^delete/.test(a) ? "delete" : /^(approve|reject)/.test(a) ? "approve" : /^request/.test(a) ? "request" : /^(create|createRepair)/.test(a) ? "create" : "update";
@@ -3451,10 +3579,44 @@ window.__ASSETSYNC = {
     this._refs = null; this.assets = null; this.orders = null; this.live = false;
   },
 };
+// วัน/เดือน/ปี(พ.ศ.) เวลา — ใช้กับ "เพิ่มโดย / แก้ไขล่าสุดโดย"
+window.fmtStamp = function(v){
+  if(!v) return "";
+  const d = new Date(v); if(isNaN(d)) return String(v);
+  return `${String(d.getDate()).padStart(2,"0")}/${String(d.getMonth()+1).padStart(2,"0")}/${d.getFullYear()+543} ${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}`;
+};
+// ข้อมูลผู้เพิ่ม/ผู้แก้ของใบแจ้งซ่อม — ใบเก่ายังไม่มีฟิลด์ผู้แก้ ใช้ผู้แจ้ง + รายการล่าสุดในประวัติการดำเนินการแทน
+window.repairStamp = function(r){
+  if(!r) return null;
+  const tl = Array.isArray(r.timeline) ? r.timeline.filter(t=>t && t.when) : [];
+  const last = tl.length>1 ? tl.slice().sort((a,b)=>new Date(a.when)-new Date(b.when))[tl.length-1] : null;
+  return {
+    createdByName: r.createdByName || r.reporterName || "", createdAt: r.createdAt,
+    updatedByName: r.updatedByName || (last && last.by) || "", updatedAt: r.updatedByName ? r.updatedAt : ((last && last.when) || r.updatedAt),
+  };
+};
+// บรรทัด "เพิ่ม: ชื่อ · วันที่ เวลา" / "แก้ไขล่าสุด: ชื่อ · วันที่ เวลา" — ข้อมูลเก่าก่อนมีระบบนี้จะแสดงเท่าที่มี
+window.RecordStamp = function({r, style, inline}){
+  if(!r) return null;
+  const add = r.createdByName || r.createdAt ? { n:r.createdByName, t:r.createdAt } : null;
+  const updT = r.updatedAt ? new Date(r.updatedAt).getTime() : 0, addT = r.createdAt ? new Date(r.createdAt).getTime() : 0;
+  const upd = (r.updatedByName || r.updatedAt) && !(addT && updT && Math.abs(updT-addT) < 60000 && (r.updatedByName||"")===(r.createdByName||"")) ? { n:r.updatedByName, t:r.updatedAt } : null;
+  if(!add && !upd) return null;
+  const line = (icon,label,x)=>(
+    <div style={{whiteSpace:inline?"nowrap":"normal"}}><i className={`fa-solid ${icon}`} style={{marginRight:4,opacity:.7}}></i>{label} {x.n || "—"}{x.t ? ` · ${window.fmtStamp(x.t)}` : ""}</div>
+  );
+  return (
+    <div style={{fontSize:11,color:"var(--muted)",lineHeight:1.45,marginTop:4,...(style||{})}}>
+      {add && line("fa-user-plus","เพิ่ม:",add)}
+      {upd && line("fa-user-pen","แก้ไขล่าสุด:",upd)}
+    </div>
+  );
+};
+
 // "เพิ่มโดย / แก้ไขล่าสุดโดย" — ข้อมูลเก่าก่อนมีฟีเจอร์นี้จะไม่มีชื่อ
 window.recordByText = function(r, short){
   if(!r) return "";
-  const d = (v)=> v ? (window.__DATA.fmtDate ? window.__DATA.fmtDate(v) : String(v).slice(0,10)) : "";
+  const d = (v)=> v ? window.fmtStamp(v) : "";
   const add = r.createdByName ? `เพิ่มโดย ${r.createdByName}${!short&&r.createdAt?` · ${d(r.createdAt)}`:""}` : "";
   const upd = r.updatedByName && (!short || !r.createdByName || r.updatedByName!==r.createdByName) ? `แก้ไขล่าสุดโดย ${r.updatedByName}${!short&&r.updatedAt?` · ${d(r.updatedAt)}`:""}` : "";
   return [add, upd].filter(Boolean).join(" · ");
@@ -5037,6 +5199,50 @@ function Projects({user}){
     if(done) setRows(rows.filter(x=>x.id!==p.id));   // applyDeleteLocally จัดการแคชกลางให้แล้ว
   };
 
+  // ชื่อโครงการที่ยังถูกใช้อยู่ในข้อมูล แต่ไม่มีในรายการโครงการแล้ว (เช่น เปลี่ยนชื่อก่อนมีระบบอัปเดตตาม / สะกดต่างกัน)
+  const canMerge = ["Admin","Director","Officer"].includes(user.role);
+  const [orphanTick,setOrphanTick] = React.useState(0);
+  const orphans = React.useMemo(()=>{
+    const D = window.__DATA, names = new Set((D.projects||[]).map(p=>p.name)), m = {};
+    const hit = (n,label)=>{ if(!n || names.has(n)) return; (m[n] = m[n] || {})[label] = ((m[n]||{})[label]||0) + 1; };
+    (D.machines||[]).forEach(x=>hit(x.project,"เครื่องจักร"));
+    (D.repairs||[]).forEach(x=>hit(x.project,"ใบแจ้งซ่อม"));
+    (D.users||[]).forEach(u=>(Array.isArray(u.projects)?u.projects:[]).forEach(n=>hit(n,"สิทธิ์ผู้ใช้")));
+    (D.withdrawals||[]).forEach(x=>hit(x.project,"ใบเบิก"));
+    (D.assetRegistry||[]).forEach(x=>hit(x.site,"ทรัพย์สิน"));
+    return Object.entries(m).map(([name,c])=>({name,c,total:Object.values(c).reduce((a,b)=>a+b,0)})).sort((a,b)=>b.total-a.total);
+  },[rows,orphanTick]);
+  // เดาโครงการที่น่าจะใช่ (ชื่อคล้ายกันที่สุด) ไว้เป็นค่าเริ่มต้น
+  const guessProject = (name)=>{
+    const norm = (t)=>String(t||"").replace(/[\s()\-.]/g,"").replace(/ต/g,"ศ").toLowerCase();
+    const all = (window.__DATA.projects||[]).map(p=>p.name);
+    return all.find(n=>norm(n)===norm(name)) || all.find(n=>norm(n).includes(norm(name))||norm(name).includes(norm(n))) || "";
+  };
+  const mergeOrphan = async (o)=>{
+    const esc = (v)=>String(v==null?"":v).replace(/&/g,"&amp;").replace(/</g,"&lt;");
+    const opts = (window.__DATA.projects||[]).map(p=>p.name);
+    const guess = guessProject(o.name);
+    const r = await Swal.fire({
+      title:"รวมเข้ากับโครงการ", icon:"question", width:560,
+      html:`<div style="text-align:left;font-size:13.5px">ชื่อเดิม <b style="color:#B91C1C">${esc(o.name)}</b> ไม่มีในรายการโครงการ แต่ยังถูกใช้อยู่ใน ${esc(Object.entries(o.c).map(([k,n])=>`${k} ${n}`).join(" · "))}<br/><br/>เลือกโครงการที่ถูกต้อง ระบบจะเปลี่ยนชื่อเดิมเป็นชื่อนี้ในทุกรายการที่ลิงก์อยู่ (รวมทรัพย์สิน ใบส่งของ สต๊อก และประวัติการย้าย)</div>`,
+      input:"select", inputOptions:Object.fromEntries(opts.map(n=>[n,n])), inputValue:guess, inputPlaceholder:"— เลือกโครงการ —",
+      inputValidator:(v)=>!v ? "กรุณาเลือกโครงการ" : null,
+      showCancelButton:true, confirmButtonText:"รวมชื่อ", cancelButtonText:"ยกเลิก", confirmButtonColor:"#1E40AF",
+    });
+    if(!r.isConfirmed) return;
+    Swal.fire({title:"กำลังอัปเดตข้อมูลที่ลิงก์อยู่...",allowOutsideClick:false,didOpen:()=>Swal.showLoading()});
+    try{
+      const res = await window.api("mergeProjectName",{oldName:o.name,newName:r.value,by:{id:user.id,name:user.name,role:user.role}});
+      try{ await window.__DATA.bootstrap(); }catch(e){}
+      window.__DATA.siteStock = null; window.__DATA.generalRecords = null;
+      if(!(window.__ASSETSYNC && window.__ASSETSYNC.live)){ window.__DATA.assetRegistry = null; window.__DATA.deliveryOrders = null; }
+      window.dispatchEvent(new Event("rms-user-updated"));
+      setOrphanTick(t=>t+1);
+      const sum = window.cascadeSummary(res);
+      Swal.fire({icon:"success",title:"รวมชื่อโครงการแล้ว",html:sum?`<span style="font-size:13px;color:#64748B">${esc(sum)}</span>`:"ไม่มีรายการที่ต้องแก้"});
+    }catch(err){ Swal.fire({icon:"error",title:"รวมชื่อไม่สำเร็จ",text:err.message}); }
+  };
+
   const STATUS_COLOR = {active:"#10B981",inactive:"#94A3B8"};
   const STATUS_LABEL = {active:"ดำเนินการ",inactive:"ปิดโครงการ"};
 
@@ -5051,6 +5257,20 @@ function Projects({user}){
           </button>
         )}
       </div>
+      {canMerge && orphans.length>0 && (
+        <div style={{margin:"0 16px 12px",padding:"10px 14px",border:"1px solid #FDE68A",background:"#FFFBEB",borderRadius:10,display:"grid",gap:8}}>
+          <div style={{fontSize:13}}><i className="fa-solid fa-triangle-exclamation" style={{color:"#B45309",marginRight:6}}></i><b>ชื่อโครงการที่ไม่มีในรายการ แต่ยังถูกใช้อยู่ในข้อมูล</b> <span style={{color:"var(--muted)"}}>· ข้อมูลเหล่านี้จะไม่ขึ้นเมื่อกรองตามโครงการ</span></div>
+          {orphans.map(o=>(
+            <div key={o.name} style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",fontSize:13}}>
+              <span style={{fontWeight:600,color:"#B91C1C"}}>{o.name}</span>
+              <span style={{color:"var(--muted)"}}>{Object.entries(o.c).map(([k,n])=>`${k} ${n}`).join(" · ")}</span>
+              {guessProject(o.name) && <span style={{color:"var(--muted)"}}>→ น่าจะเป็น <b style={{color:"var(--text)"}}>{guessProject(o.name)}</b></span>}
+              <div style={{flex:1}}></div>
+              <button className="btn btn-sm btn-primary" onClick={()=>mergeOrphan(o)}><i className="fa-solid fa-code-merge"></i> รวมเข้าโครงการ</button>
+            </div>
+          ))}
+        </div>
+      )}
       <div className="table-wrap">
         <table className="data">
           <thead><tr>
@@ -5081,7 +5301,7 @@ function Projects({user}){
                   </td>
                   <td>
                     <div style={{display:"flex",alignItems:"center",gap:8}}>
-                      <span>{p.name}</span>
+                      <span>{p.name}<window.RecordStamp r={p}/></span>
                       {window.hasLatLng(p)
                         ? <i className="fa-solid fa-location-dot" title={`ปักหมุดแล้ว · ${Number(p.lat).toFixed(5)}, ${Number(p.lng).toFixed(5)}`} style={{color:"#10B981",fontSize:12}}></i>
                         : <i className="fa-solid fa-location-crosshairs" title="ยังไม่ได้ปักหมุดที่ตั้ง — จะไม่ขึ้นบนแผนที่หน้าแดชบอร์ด" style={{color:"#CBD5E1",fontSize:12}}></i>}
@@ -6332,7 +6552,7 @@ function Repairs({user}){
                 <tr key={r.id}>
                   <td><span className="ticket-id" style={{cursor:"pointer",textDecoration:"underline"}} onClick={()=>setDetail(r)}>{r.running}</span></td>
                   <td className="hide-on-mobile"><span className="site-id">{r.siteId||"—"}</span></td>
-                  <td style={{color:"var(--muted)",whiteSpace:"nowrap"}}>{window.__DATA.fmtDate(r.createdAt)}</td>
+                  <td style={{color:"var(--muted)",whiteSpace:"nowrap"}}>{window.__DATA.fmtDate(r.createdAt)}<window.RecordStamp r={window.repairStamp(r)} inline/></td>
                   <td><div className="cell-title"><ProblemLines title={r.title} max={4}/><div className="desc">{r.machineCode&&<span className="mono" style={{marginRight:6}}>{r.machineCode}</span>}{r.desc.slice(0,60)}{r.desc.length>60?"…":""}</div></div></td>
                   <td style={{fontSize:13}}><ProjectLabel name={r.project}/>{r.subSite && <div style={{marginTop:3}}><SubSiteTag value={r.subSite} project={r.project}/></div>}</td>
                   <td className="hide-on-mobile"><CategoryChip categoryId={r.categoryId}/></td>
@@ -6832,6 +7052,7 @@ function RepairDetail({r,onClose,user,onQuick,onEdit,onEditParts,onProblems,onDe
         <div><div className="k">ผู้รับผิดชอบ</div><div className="v">{r.assignedId ? <><Avatar name={window.getUser(r.assignedId)?.name}/>{window.getUser(r.assignedId)?.name}</> : <span style={{color:"var(--muted)"}}>ยังไม่มอบหมาย</span>}</div></div>
         <div><div className="k">ค่าใช้จ่ายรวม</div><div className="v">{r.cost ? <span style={{color:"var(--primary)",fontWeight:500}}>{Number(r.cost).toLocaleString("th-TH",{minimumFractionDigits:2,maximumFractionDigits:2})} บาท</span> : <span style={{color:"var(--muted)"}}>—</span>}</div></div>
         <div><div className="k">สถานะปัจจุบัน</div><div className="v"><Badge status={r.status}/></div></div>
+        <div className="full"><div className="k">บันทึก / แก้ไขล่าสุด</div><window.RecordStamp r={window.repairStamp(r)} style={{fontSize:12.5,color:"var(--text)"}}/></div>
       </div>
 
       {(r.parts && r.parts.length>0) &&<div style={{marginTop:18,border:"1px solid var(--line)",borderRadius:10,overflow:"hidden"}}>
@@ -7447,7 +7668,7 @@ function Users({user}){
             {filtered.map(u=>(
               <tr key={u.id}>
                 <td><span className="mono" style={{background:"var(--line-soft)",padding:"2px 7px",borderRadius:6,fontSize:12.5}}>{u.username}</span></td>
-                <td><Avatar name={u.name}/>{u.name}</td>
+                <td><Avatar name={u.name}/>{u.name}<window.RecordStamp r={u}/></td>
                 <td className="hide-on-mobile"><span className="badge" style={{background:roleColors[u.role]+"22",color:roleColors[u.role]}}><span className="dot"></span>{u.role}</span></td>
                 <td className="hide-on-mobile">{u.dept}</td>
                 <td className="hide-on-mobile">{renderProjectAccess(u)}</td>
@@ -7603,7 +7824,7 @@ function Categories({user}){
                 <tr key={c.id}>
                   <td className="hide-on-mobile"><span className="color-swatch" style={{background:c.color}}></span> <span className="mono" style={{fontSize:12,color:"var(--muted)"}}>{c.color}</span></td>
                   <td><div style={{width:36,height:36,borderRadius:8,background:c.color+"22",color:c.color,display:"grid",placeItems:"center",fontSize:16}}><i className={`fa-solid ${c.icon}`}></i></div></td>
-                  <td style={{fontWeight:500}}>{c.name}</td>
+                  <td style={{fontWeight:500}}>{c.name}<window.RecordStamp r={c}/></td>
                   <td className="hide-on-mobile"><span className="mono" style={{fontSize:12,color:"var(--muted)"}}>{c.icon}</span></td>
                   <td className="hide-on-mobile"><strong>{cnt}</strong> <span style={{color:"var(--muted)",fontSize:12}}>งาน</span></td>
                   <td><div className="row-actions"><button className="ia" onClick={()=>setEdit(c)}><i className="fa-solid fa-pen"></i></button><button className="ia danger" onClick={()=>del(c)}><i className="fa-solid fa-trash"></i></button></div></td>
@@ -8013,7 +8234,7 @@ function Machines({user}){
           const before = (window.__DATA.machines||[]).find(x=>x.id===form.id) || {};
           const changes = window.diffFields(before, form, window.MACHINE_FIELD_LABELS);
           const sent = await window.requestEditApproval({
-            user, action:"updateMachine", payload:{ id:form.id, patch:form, by:{id:user.id,name:user.name} },
+            user, action:"updateMachine", payload:{ id:form.id, patch:form, base:(edit && edit.m) || before, by:{id:user.id,name:user.name} },
             entityLabel:"เครื่องจักร", targetName:`${form.name||""} (${form.code||""})`.trim(), project:form.project||"",
             targetInfo:[form.brand,form.model,form.serial].filter(Boolean).join(" · "),
             changes,
@@ -8021,8 +8242,8 @@ function Machines({user}){
           if(sent) setEdit(null);
           return;
         }
-        const res = await window.api("updateMachine",{id:form.id,patch:{...form},by:{id:user.id,name:user.name}});
-        const saved = {...form, ...((res&&res.stamp)||{})};
+        const res = await window.api("updateMachine",{id:form.id,patch:{...form},base:(edit && edit.m) || (window.__DATA.machines||[]).find(x=>x.id===form.id) || null,by:{id:user.id,name:user.name}});
+        const saved = (res && res.machine) ? {...res.machine, id:form.id} : {...form, ...((res&&res.stamp)||{})};
         setRows(rows.map(x=>x.id===form.id?saved:x));
         syncCache(all=>all.map(x=>x.id===form.id?saved:x));
         const sum = window.cascadeSummary(res && res.cascade);
@@ -8053,11 +8274,10 @@ function Machines({user}){
     const when = moveDate ? new Date(moveDate + "T" + String(now.getHours()).padStart(2,"0") + ":" + String(now.getMinutes()).padStart(2,"0") + ":00") : now;
     const entry = {from:machine.project||"ไม่ระบุ", to:toProject, fromSubSite:machine.subSite||"", toSubSite:toSubSite||"",
                    when:when.toISOString(), recordedAt:now.toISOString(), by:user.name, note:note||""};
-    const transferHistory = [...(machine.transferHistory||[]), entry];
-    const patch = {project:toProject, subSite:toSubSite||"", transferHistory};
+    const patch = {project:toProject, subSite:toSubSite||""};
     try{
-      await window.api("updateMachine",{id:machine.id, patch});
-      const updated = {...machine, ...patch};
+      const res = await window.api("updateMachine",{id:machine.id, patch, appendTransfer:entry});
+      const updated = (res && res.machine) ? {...res.machine, id:machine.id} : {...machine, ...patch, transferHistory:[...(machine.transferHistory||[]), entry]};
       setRows(rows.map(x=>x.id===machine.id?updated:x));
       syncCache(all=>all.map(x=>x.id===machine.id?updated:x));
       setDetail(updated);
@@ -8128,7 +8348,7 @@ function Machines({user}){
               <div className="n">{m.name}</div>
               <div className="m">{m.code}{m.brand?` · ${m.brand}`:""}{m.model?` ${m.model}`:""}</div>
               {m.serial && <div className="m mono" style={{fontSize:11,marginTop:1,opacity:.75}}>{m.serial}</div>}
-              {m.createdByName && <div className="m" style={{fontSize:11,marginTop:1,opacity:.7}}><i className="fa-solid fa-user-pen" style={{marginRight:4}}></i>เพิ่มโดย {m.createdByName}</div>}
+              <window.RecordStamp r={m} style={{marginTop:1}}/>
               <div className="meta"><span><i className="fa-solid fa-diagram-project"></i> <ProjectLabel name={m.project}/></span>{m.subSite&&<span><i className="fa-solid fa-sitemap"></i> {m.subSite}</span>}{m.ownership&&<span><i className="fa-solid fa-handshake"></i> {m.ownership}</span>}</div>
             </div>
           </div>
@@ -8487,7 +8707,7 @@ function MachineDetail({m,user,onClose,onEdit,onDelete,onTransfer,onPatchMachine
             <div><div className="k">ซ่อมบำรุงล่าสุด</div><div className="v">{m.lastService||"—"}</div></div>
             <div><div className="k">ชั่วโมงทำงาน</div><div className="v">{Number(m.hours||0).toLocaleString()} ชม.</div></div>
             <div><div className="k">พนักงานขับ / ผู้ควบคุม</div><div className="v">{m.driverName||"—"}</div></div>
-            <div><div className="k">เพิ่มข้อมูลโดย</div><div className="v">{m.createdByName ? <>{m.createdByName}{m.createdAt?<span style={{color:"var(--muted)",fontSize:12}}> · {window.__DATA.fmtDate(m.createdAt)}</span>:null}</> : <span style={{color:"var(--muted)"}}>— (ข้อมูลเดิม)</span>}</div></div>
+            <div><div className="k">เพิ่ม / แก้ไขล่าสุด</div><div className="v">{(m.createdByName||m.updatedByName) ? <window.RecordStamp r={m} style={{fontSize:12.5,color:"var(--text)",marginTop:0}}/> : <span style={{color:"var(--muted)"}}>— (ข้อมูลเดิม)</span>}</div></div>
             <div><div className="k">แก้ไขล่าสุดโดย</div><div className="v">{m.updatedByName ? <>{m.updatedByName}{m.updatedAt?<span style={{color:"var(--muted)",fontSize:12}}> · {window.__DATA.fmtDate(m.updatedAt)}</span>:null}</> : "—"}</div></div>
           </div>
           <div style={{marginTop:12,padding:"10px 14px",background:"#F5F3FF",border:"1px solid #DDD6FE",borderRadius:10}}>
@@ -8888,7 +9108,7 @@ function Withdrawals({user,view="docs"}){
       </div>
     ))}
   </div></>;
-  return <><div className="card"><div className="filters"><div className="search-input"><i className="fa-solid fa-magnifying-glass"></i><input value={q} onChange={e=>setQ(e.target.value)} placeholder="ค้นหาเลขที่ใบเบิก / โครงการ / หน่วยงาน..." /></div><div className="spacer"></div>{canEdit&&<button className="btn btn-primary" onClick={()=>setEdit({docNo:"",docDate:window.__DATA.fmtDate(new Date()),project:"",department:"",requester:user.name||"",items:[{name:"",qty:"",unit:"",remark:""}],note:""})}><i className="fa-solid fa-plus"></i> เพิ่มรายการเบิก</button>}</div>{tabBar}<div className="table-wrap"><table className="data"><thead><tr><th>เลขที่</th><th>วันที่</th><th>หน่วยงาน/โครงการ</th><th>ผู้เบิก</th><th>รายการ</th><th>จัดหาแล้ว</th><th>PDF</th><th></th></tr></thead><tbody>{filtered.map(doc=>{ const sc=supplyCount(doc); return <tr key={doc.key||doc.docNo}><td><span className="ticket-id">{doc.docNo||"-"}</span></td><td>{doc.docDate||"-"}</td><td>{doc.project||doc.department||"-"}{doc.department&&doc.project&&doc.department!==doc.project&&<div style={{fontSize:12,color:"var(--muted)"}}>{doc.department}</div>}</td><td>{doc.requester||"-"}</td><td>{parseItems(doc).length.toLocaleString("th-TH")}</td><td><span className="badge" style={sc.total&&sc.done===sc.total?{background:"#DCFCE7",color:"#166534"}:sc.done?{background:"#FEF3C7",color:"#92400E"}:{background:"#FEE2E2",color:"#B91C1C"}}>{sc.done}/{sc.total}</span></td><td><button className="btn btn-sm btn-ghost" onClick={()=>downloadPdf(doc)}><i className="fa-solid fa-file-pdf"></i> PDF</button></td><td>{canEdit&&<div className="row-actions"><button className="ia" onClick={()=>setEdit(doc)}><i className="fa-solid fa-pen"></i></button><button className="ia danger" onClick={()=>remove(doc)}><i className="fa-solid fa-trash"></i></button></div>}</td></tr>; })}{filtered.length===0&&<tr><td colSpan="8"><div className="empty"><i className="fa-solid fa-file-invoice"></i><div className="t">ยังไม่มีรายการเบิกของ</div><div>กดเพิ่มรายการเบิกเพื่อเริ่มต้น</div></div></td></tr>}</tbody></table></div></div>{edit&&<WithdrawalForm initial={edit} user={user} rows={rows} onClose={()=>setEdit(null)} onSave={save}/>}</>;
+  return <><div className="card"><div className="filters"><div className="search-input"><i className="fa-solid fa-magnifying-glass"></i><input value={q} onChange={e=>setQ(e.target.value)} placeholder="ค้นหาเลขที่ใบเบิก / โครงการ / หน่วยงาน..." /></div><div className="spacer"></div>{canEdit&&<button className="btn btn-primary" onClick={()=>setEdit({docNo:"",docDate:window.__DATA.fmtDate(new Date()),project:"",department:"",requester:user.name||"",items:[{name:"",qty:"",unit:"",remark:""}],note:""})}><i className="fa-solid fa-plus"></i> เพิ่มรายการเบิก</button>}</div>{tabBar}<div className="table-wrap"><table className="data"><thead><tr><th>เลขที่</th><th>วันที่</th><th>หน่วยงาน/โครงการ</th><th>ผู้เบิก</th><th>รายการ</th><th>จัดหาแล้ว</th><th>PDF</th><th></th></tr></thead><tbody>{filtered.map(doc=>{ const sc=supplyCount(doc); return <tr key={doc.key||doc.docNo}><td><span className="ticket-id">{doc.docNo||"-"}</span><window.RecordStamp r={doc} inline/></td><td>{doc.docDate||"-"}</td><td>{doc.project||doc.department||"-"}{doc.department&&doc.project&&doc.department!==doc.project&&<div style={{fontSize:12,color:"var(--muted)"}}>{doc.department}</div>}</td><td>{doc.requester||"-"}</td><td>{parseItems(doc).length.toLocaleString("th-TH")}</td><td><span className="badge" style={sc.total&&sc.done===sc.total?{background:"#DCFCE7",color:"#166534"}:sc.done?{background:"#FEF3C7",color:"#92400E"}:{background:"#FEE2E2",color:"#B91C1C"}}>{sc.done}/{sc.total}</span></td><td><button className="btn btn-sm btn-ghost" onClick={()=>downloadPdf(doc)}><i className="fa-solid fa-file-pdf"></i> PDF</button></td><td>{canEdit&&<div className="row-actions"><button className="ia" onClick={()=>setEdit(doc)}><i className="fa-solid fa-pen"></i></button><button className="ia danger" onClick={()=>remove(doc)}><i className="fa-solid fa-trash"></i></button></div>}</td></tr>; })}{filtered.length===0&&<tr><td colSpan="8"><div className="empty"><i className="fa-solid fa-file-invoice"></i><div className="t">ยังไม่มีรายการเบิกของ</div><div>กดเพิ่มรายการเบิกเพื่อเริ่มต้น</div></div></td></tr>}</tbody></table></div></div>{edit&&<WithdrawalForm initial={edit} user={user} rows={rows} onClose={()=>setEdit(null)} onSave={save}/>}</>;
 }
 
 // จำนวนรายการในใบเบิกที่ยังไม่ได้ซื้อ/จัดหา — ใช้ทำตัวเลขที่เมนู
@@ -9216,7 +9436,7 @@ function SiteStock({user}){
           <tbody>
             {shownItems.map(i=>{ const low=isLow(i); const empty=(Number(i.qty)||0)<=0; return (
               <tr key={i.key}>
-                <td>{i.code&&<span className="ticket-id" style={{marginRight:6}}>{i.code}</span>}<span className="cell-title" style={{display:"inline"}}>{i.name}</span>{i.category&&<div style={{fontSize:12,color:"var(--muted)"}}>{i.category}</div>}</td>
+                <td>{i.code&&<span className="ticket-id" style={{marginRight:6}}>{i.code}</span>}<span className="cell-title" style={{display:"inline"}}>{i.name}</span><window.RecordStamp r={i}/>{i.category&&<div style={{fontSize:12,color:"var(--muted)"}}>{i.category}</div>}</td>
                 <td style={{fontSize:13}}>{i.project?<ProjectLabel name={i.project}/>:"—"}{i.subSite&&<div style={{marginTop:3}}><SubSiteTag value={i.subSite} project={i.project}/></div>}</td>
                 <td style={{whiteSpace:"nowrap"}}><b style={{fontSize:15,color:empty?"#B91C1C":low?"#B45309":"inherit"}}>{fmtQty(i.qty)}</b> {i.unit||""}
                   {(low||empty) && <div style={{fontSize:11,color:empty?"#B91C1C":"#B45309",fontWeight:600}}><i className="fa-solid fa-triangle-exclamation"></i> {empty?"หมด":"ใกล้หมด"}</div>}</td>
@@ -10460,6 +10680,8 @@ async function exportAssetsExcel(list){
         "ผู้ถือครอง": r.holder || "",
         "สถานที่ (โครงการ)": r.site || "",
         "ไซต์งานย่อย": r.subSite || "",
+        "ย้ายล่าสุดมาจาก": (()=>{ const la = window.lastArrival(r); return la && (la.from||la.fromSubSite) ? [la.from, la.fromSubSite].filter(Boolean).join(" · ") : ""; })(),
+        "วันที่ย้ายล่าสุด": (()=>{ const la = window.lastArrival(r); return la && la.when ? (window.fmtDateTH ? window.fmtDateTH(la.when) : String(la.when).slice(0,10)) : ""; })(),
         "วันที่รับเข้า": String(r.receivedAt||"").slice(0,10),
         "จำนวนรูป": photos.length,
         "ลิงก์รูปที่ 1": photos[0] || "",
@@ -10543,6 +10765,37 @@ function AssetRegistry({user}){
       .catch(e=>{ if(alive) setErr(e.message||String(e)); });
     return ()=>{ alive = false; };
   },[rows]);
+
+  // รายการที่ตำแหน่งในทะเบียนไม่ตรงกับประวัติการย้ายล่าสุด (เช่น ย้ายด้วยระบบรุ่นเก่าที่ไม่ได้บันทึกไซต์งานย่อย)
+  const locFixes = React.useMemo(()=>{
+    const out = {};
+    (rows||[]).forEach(r=>{ const fx = window.assetLocationFix(r); if(fx) out[r.key] = fx; });
+    return out;
+  },[rows]);
+  const locFixCount = Object.keys(locFixes).length;
+  const [syncing,setSyncing] = React.useState(false);
+  const syncLocations = async ()=>{
+    const list = (rows||[]).filter(r=>locFixes[r.key]);
+    if(!list.length) return;
+    const esc = (v)=>String(v==null?"":v).replace(/&/g,"&amp;").replace(/</g,"&lt;");
+    const loc = (site,sub)=> site ? `${esc(window.projectShort(site))}${sub?` · ${esc(sub)}`:""}` : "—";
+    const lines = list.slice(0,40).map(r=>{ const fx = locFixes[r.key];
+      return `<div style="padding:4px 0;border-bottom:1px dashed #E2E8F0"><b>${esc(r.assetCode||"ไม่มีรหัส")}</b> ${esc(r.name)}<br/><span style="color:#B91C1C">${loc(fx.fromSite,fx.fromSubSite)}</span> → <span style="color:#047857;font-weight:600">${loc(fx.site,fx.subSite)}</span>${fx.docNo?` <span style="color:#64748B">(${esc(fx.docNo)})</span>`:""}</div>`; }).join("");
+    const c = await Swal.fire({
+      title:`อัปเดตตำแหน่ง ${list.length} รายการ?`, icon:"question", width:620,
+      html:`<div style="text-align:left;font-size:13px;max-height:340px;overflow:auto">${lines}${list.length>40?`<div style="color:#64748B;padding-top:6px">… และอีก ${list.length-40} รายการ</div>`:""}</div>
+            <div style="font-size:12px;color:#64748B;margin-top:10px;text-align:left">ตั้งโครงการ/ไซต์งานย่อยของแต่ละรายการให้ตรงกับประวัติการย้ายล่าสุด · ไม่แตะรายการที่มีคนแก้ไขเองหลังย้าย</div>`,
+      showCancelButton:true, confirmButtonText:"อัปเดตทะเบียน", cancelButtonText:"ยกเลิก", confirmButtonColor:"#1E40AF",
+    });
+    if(!c.isConfirmed) return;
+    setSyncing(true);
+    try{
+      const res = await window.api("syncAssetLocations",{ keys:list.map(r=>r.key), by:{id:user.id,name:user.name} });
+      if(!(window.__ASSETSYNC && window.__ASSETSYNC.live)){ window.__DATA.assetRegistry = null; setRows(null); }
+      Swal.fire({icon:"success",title:`อัปเดตตำแหน่งแล้ว ${res.updated} รายการ`,timer:1800,showConfirmButton:false,toast:true,position:"top-end"});
+    }catch(e){ Swal.fire({icon:"error",title:"อัปเดตไม่สำเร็จ",text:e.message}); }
+    finally{ setSyncing(false); }
+  };
 
   // เครื่องจักรจากทะเบียนเครื่องจักร — แปลงให้อยู่ในรูปแบบเดียวกับทรัพย์สิน เพื่อแสดงรวมในตารางเดียว
   // (อ่านอย่างเดียวที่หน้านี้ · แก้ไขจริงที่เมนู "ทะเบียนเครื่องจักร")
@@ -10637,7 +10890,7 @@ function AssetRegistry({user}){
       </td>
       <td>
         <div className="cell-title">{r.name||"—"}{r.serial&&<div className="desc"><span className="mono">S/N {r.serial}</span></div>}
-          {(r.createdByName||r.updatedByName) && <div className="desc" style={{fontSize:11,opacity:.8}} title={window.recordByText(r)}><i className="fa-solid fa-user-pen" style={{marginRight:4}}></i>{window.recordByText(r,true)}</div>}</div>
+          <window.RecordStamp r={r}/></div>
         {(r.photos||[]).filter(Boolean).length>0 && (
           <div style={{display:"flex",gap:4,marginTop:5,flexWrap:"wrap"}}>
             {(r.photos||[]).filter(Boolean).slice(0,3).map((url,i)=><PhotoThumb key={i} url={url} size={38} />)}
@@ -10658,6 +10911,18 @@ function AssetRegistry({user}){
       <td style={{fontSize:13}}>
         {r.site ? <ProjectLabel name={r.site}/> : <span style={{color:"var(--muted)"}}>—</span>}
         {r.subSite && <div style={{marginTop:3}}><SubSiteTag value={r.subSite} project={r.site}/></div>}
+        {(()=>{ const la = window.lastArrival(r); return la && (la.from || la.fromSubSite) ? (
+          <div style={{fontSize:11.5,color:"var(--muted)",marginTop:4,lineHeight:1.4}}
+               title={`ย้ายล่าสุด${la.docNo?` · ใบส่งของ ${la.docNo}`:""}${la.partial&&la.qty?` · ย้ายมา ${la.qty} หน่วย (บางส่วน)`:""}`}>
+            <i className="fa-solid fa-arrow-turn-up" style={{transform:"rotate(90deg)",marginRight:5,color:"#7C3AED",fontSize:10}}></i>
+            มาจาก <span style={{color:"var(--text)",fontWeight:500}}>{la.from ? window.projectShort(la.from) : "—"}{la.fromSubSite?` · ${la.fromSubSite}`:""}</span>
+            {la.when && <span> · {window.fmtDateTH ? window.fmtDateTH(la.when) : String(la.when).slice(0,10)}</span>}
+          </div>) : null; })()}
+        {locFixes[r.key] && (
+          <div style={{fontSize:11.5,color:"#B45309",marginTop:3}} title={`ประวัติการย้ายล่าสุด${locFixes[r.key].docNo?` (${locFixes[r.key].docNo})`:""} ระบุว่าอยู่ที่ ${locFixes[r.key].site}${locFixes[r.key].subSite?` · ${locFixes[r.key].subSite}`:""}`}>
+            <i className="fa-solid fa-location-crosshairs" style={{marginRight:4}}></i>ตามประวัติ: {window.projectShort(locFixes[r.key].site)}{locFixes[r.key].subSite?` · ${locFixes[r.key].subSite}`:""}
+          </div>
+        )}
         {(r.transferHistory||[]).length>0 && r.__src!=="machine" && (
           <button className="ia" title="ประวัติการย้าย" onClick={()=>setHistory(r)} style={{color:"#7C3AED",marginLeft:4}}>
             <i className="fa-solid fa-clock-rotate-left"></i>
@@ -10781,6 +11046,18 @@ function AssetRegistry({user}){
         {canEdit && <button className="btn btn-ghost" style={{color:"#7C3AED",borderColor:"#DDD6FE"}} onClick={()=>setMoveOpen({preset:{fromProject:site||"",fromSubSite:site?(subSite||""):"",pick:{}}})} title="ย้ายทรัพย์สินระหว่างโครงการ พร้อมออกใบส่งของ (DO)"><i className="fa-solid fa-right-left"></i> ย้ายทรัพย์สิน</button>}
         {canEdit && <button className="btn btn-primary" onClick={()=>setEdit({mode:"add",data:{...blank}})}><i className="fa-solid fa-plus"></i> เพิ่มทรัพย์สิน</button>}
       </div>
+      {canEdit && locFixCount>0 && (
+        <div style={{margin:"0 16px 12px",padding:"10px 14px",border:"1px solid #FDE68A",background:"#FFFBEB",borderRadius:10,display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+          <i className="fa-solid fa-triangle-exclamation" style={{color:"#B45309"}}></i>
+          <div style={{flex:1,minWidth:240,fontSize:13}}>
+            <b>{locFixCount.toLocaleString("th-TH")} รายการ</b> ตำแหน่งในทะเบียนไม่ตรงกับประวัติการย้ายล่าสุด
+            <span style={{color:"var(--muted)"}}> · เช่น ย้ายไปไซต์งานย่อยแล้วแต่ทะเบียนยังไม่แสดงไซต์ (รายการที่ไม่ตรงมีไอคอน <i className="fa-solid fa-location-crosshairs" style={{color:"#B45309"}}></i>)</span>
+          </div>
+          <button className="btn btn-sm btn-primary" disabled={syncing} onClick={syncLocations}>
+            {syncing ? <><div className="spinner" style={{width:13,height:13,borderWidth:2}}></div> กำลังอัปเดต...</> : <><i className="fa-solid fa-arrows-rotate"></i> อัปเดตตามประวัติการย้าย</>}
+          </button>
+        </div>
+      )}
       <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",padding:"0 16px 12px"}}>
         <div className="seg" style={{display:"inline-flex",background:"var(--bg)",border:"1px solid var(--line)",borderRadius:10,padding:3}}>
           {[{k:"list",l:"รายการทรัพย์สิน",i:"fa-list"},{k:"summary",l:"สรุปตามชื่อทรัพย์สิน",i:"fa-chart-simple"}].map(t=>(
@@ -10902,7 +11179,12 @@ function AssetHistoryModal({asset,onClose}){
       title={<><i className="fa-solid fa-clock-rotate-left" style={{color:"#7C3AED",marginRight:8}}></i>ประวัติการย้ายโครงการ</>}
       footer={<button className="btn btn-ghost" onClick={onClose}>ปิด</button>}>
       <div style={{marginBottom:12,fontSize:13,color:"var(--muted)"}}>
-        <span className="ticket-id">{asset.assetCode||asset.id}</span> {asset.name}
+        <span className="ticket-id">{asset.assetCode||asset.id||"ไม่มีรหัส"}</span> {asset.name}
+        <div style={{marginTop:6}}>ตำแหน่งในทะเบียนตอนนี้: <b style={{color:"var(--text)"}}>{asset.site ? window.projectShort(asset.site) : "—"}{asset.subSite?` · ${asset.subSite}`:""}</b></div>
+        {(()=>{ const fx = window.assetLocationFix(asset); return fx ? (
+          <div style={{marginTop:6,padding:"7px 10px",borderRadius:8,background:"#FFFBEB",border:"1px solid #FDE68A",color:"#92400E",fontSize:12.5}}>
+            <i className="fa-solid fa-triangle-exclamation" style={{marginRight:5}}></i>ไม่ตรงกับประวัติการย้ายล่าสุด ({window.projectShort(fx.site)}{fx.subSite?` · ${fx.subSite}`:""}) · กด "อัปเดตตามประวัติการย้าย" ที่หน้าทะเบียนทรัพย์สิน
+          </div>) : null; })()}
       </div>
       <div style={{display:"grid",gap:8}}>
         {list.map((t,i)=>(
@@ -11669,6 +11951,7 @@ function DeliveryOrders({user}){
                     title={`ยกเลิกโดย ${d.cancelledBy||"—"} เมื่อ ${window.__DATA.fmtDate(d.cancelledAt)}${d.cancelReason?" · "+d.cancelReason:""}${d.stockRestored?" · คืนของแล้ว":" · ไม่ได้คืนของ"}`}>
                     <i className="fa-solid fa-ban"></i> ยกเลิกแล้ว
                   </div>}
+                  <window.RecordStamp r={{createdByName:d.createdByName||d.by, createdAt:d.createdAt||d.recordedAt||d.when, updatedByName:d.updatedByName||d.updatedBy, updatedAt:d.updatedAt}} inline/>
                 </td>
                 <td style={{minWidth:200,maxWidth:340}}>
                   {(()=>{
@@ -13991,8 +14274,8 @@ function GeneralData({user}){
                     <span style={{display:"flex",gap:10,fontSize:12,color:"var(--muted)",marginTop:6}}>
                       <span><i className="fa-solid fa-image" aria-hidden="true"></i> {(r.photos||[]).length}</span>
                       <span><i className="fa-solid fa-paperclip" aria-hidden="true"></i> {(r.files||[]).length}</span>
-                      <span style={{overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{r.updatedAt ? window.__DATA.fmtDate(r.updatedAt) : ""}</span>
                     </span>
+                    <window.RecordStamp r={r}/>
                   </span>
                 </button>
               ))}

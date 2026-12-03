@@ -353,6 +353,28 @@ function _whoNow(by) {
     name: String(cur.name || '')
   };
 }
+function _stampNew(obj, by) {
+  const w = _whoNow(by),
+    t = new Date().toISOString();
+  if (!obj.createdByName) {
+    obj.createdById = w.id;
+    obj.createdByName = w.name;
+  }
+  if (!obj.createdAt) obj.createdAt = t;
+  obj.updatedById = w.id;
+  obj.updatedByName = w.name;
+  obj.updatedAt = t;
+  return obj;
+}
+function _stampEdit(obj, by) {
+  const w = _whoNow(by);
+  delete obj.createdById;
+  delete obj.createdByName;
+  obj.updatedById = w.id;
+  obj.updatedByName = w.name;
+  obj.updatedAt = new Date().toISOString();
+  return obj;
+}
 function _cleanSnapshot(snap) {
   if (!snap || typeof snap !== 'object') return null;
   const fields = (Array.isArray(snap.fields) ? snap.fields : []).slice(0, 24).map(f => ({
@@ -403,6 +425,60 @@ async function _logDelete(entry) {
     });
   } catch (e) {}
 }
+function _assetLocationFix(a) {
+  if (!a) return null;
+  const hist = (Array.isArray(a.transferHistory) ? a.transferHistory : Object.values(a.transferHistory || {})).filter(t => t && t.to && !t.splitOut).map((t, i) => ({
+    t,
+    i,
+    ts: Date.parse(t.when || '') || 0
+  })).sort((x, y) => x.ts - y.ts || x.i - y.i);
+  const lastRec = hist[hist.length - 1];
+  if (!lastRec) return null;
+  const last = lastRec.t;
+  if (last.to === 'ไม่ระบุ') return null;
+  const site = String(last.to),
+    subSite = String(last.toSubSite || '');
+  const curSite = String(a.site || ''),
+    curSub = String(a.subSite || '');
+  if (curSite === site && curSub === subSite) return null;
+  const tEntry = Date.parse(last.recordedAt || last.when || '') || 0;
+  const tUpd = Date.parse(a.updatedAt || '') || 0;
+  const editedAfter = !!(tUpd && tEntry && tUpd > tEntry + 120000);
+  if (curSite !== site) {
+    if (editedAfter || last.partial) return null;
+  } else {
+    if (curSub && editedAfter) return null;
+  }
+  return {
+    site,
+    subSite,
+    fromSite: curSite,
+    fromSubSite: curSub,
+    docNo: last.docNo || '',
+    when: last.when || ''
+  };
+}
+window.assetLocationFix = _assetLocationFix;
+window.lastArrival = function (r) {
+  if (!r) return null;
+  const hist = (Array.isArray(r.transferHistory) ? r.transferHistory : Object.values(r.transferHistory || {})).filter(t => t && t.to && !t.splitOut).map((t, i) => ({
+    t,
+    i,
+    ts: Date.parse(t.when || '') || 0
+  })).sort((x, y) => x.ts - y.ts || x.i - y.i).map(x => x.t);
+  if (!hist.length) return null;
+  const here = hist.filter(t => String(t.to) === String(r.site || ''));
+  const t = (here.length ? here : hist)[(here.length ? here : hist).length - 1];
+  const from = t.from && t.from !== 'ไม่ระบุ' ? String(t.from) : '';
+  return {
+    from,
+    fromSubSite: String(t.fromSubSite || ''),
+    when: t.when || '',
+    docNo: t.docNo || '',
+    qty: t.qty,
+    partial: !!t.partial
+  };
+};
 const _BACKUP_PATHS = {
   deleteProject: p => [['main', '/projects/' + p.id]],
   deleteUser: p => [['main', '/users/' + p.id]],
@@ -954,6 +1030,45 @@ async function api(action, payload = {}) {
           result
         };
       }
+    case 'mergeProjectName':
+      {
+        const by = payload.by || {};
+        if (!['Admin', 'Director', 'Officer'].includes(String(by.role || ''))) throw new Error('ไม่มีสิทธิ์รวมชื่อโครงการ');
+        const oldName = String(payload.oldName || ''),
+          newName = String(payload.newName || '');
+        if (!oldName || !newName || oldName === newName) throw new Error('กรุณาเลือกโครงการปลายทาง');
+        const projs = Object.values((await _db.ref('/projects').get()).val() || {});
+        if (!projs.some(p => p && p.name === newName)) throw new Error('ไม่พบโครงการ ' + newName);
+        if (projs.some(p => p && p.name === oldName)) throw new Error(`"${oldName}" ยังเป็นโครงการที่มีอยู่ — ใช้การแก้ไขชื่อโครงการแทน`);
+        return await _cascadeProjectRename(oldName, newName);
+      }
+    case 'syncAssetLocations':
+      {
+        const keys = Array.isArray(payload.keys) ? payload.keys.map(String) : null;
+        const by = payload.by || {};
+        const all = (await _assetDb.ref('/assets').get()).val() || {};
+        const when = new Date().toISOString();
+        const updates = {},
+          done = [];
+        Object.entries(all).forEach(([k, a]) => {
+          if (keys && !keys.includes(k)) return;
+          const fx = _assetLocationFix(a);
+          if (!fx) return;
+          updates['/assets/' + k + '/site'] = fx.site;
+          updates['/assets/' + k + '/subSite'] = fx.subSite;
+          updates['/assets/' + k + '/locationSyncedAt'] = when;
+          updates['/assets/' + k + '/locationSyncedBy'] = String(by.name || '');
+          done.push({
+            key: k,
+            ...fx
+          });
+        });
+        await _applyUpdates(_assetDb, updates);
+        return {
+          updated: done.length,
+          items: done
+        };
+      }
     case 'listDeleteBackups':
       {
         const all = Object.values((await _db.ref('/deleteBackups').get()).val() || {}).filter(Boolean);
@@ -1192,12 +1307,18 @@ async function api(action, payload = {}) {
           doc
         } = payload;
         const cleanKey = String(key || doc.docNo || doc.id || Date.now()).replace(/[.#$/\[\]]/g, '-').replace(/\s+/g, '-');
-        await _db.ref('/withdrawals/' + cleanKey).update({
-          ...doc,
-          updatedAt: new Date().toISOString()
-        });
+        const prevW = (await _db.ref('/withdrawals/' + cleanKey).get()).val();
+        const data = {
+          ...doc
+        };
+        if (prevW) {
+          _stampEdit(data, payload.by);
+          delete data.createdAt;
+        } else _stampNew(data, payload.by);
+        await _db.ref('/withdrawals/' + cleanKey).update(data);
         return {
-          ...doc,
+          ...(prevW || {}),
+          ...data,
           key: cleanKey
         };
       }
@@ -1231,10 +1352,14 @@ async function api(action, payload = {}) {
             qty,
             ...rest
           } = item;
-          await _db.ref('/stockItems/' + key).update({
-            ...rest,
-            updatedAt: now
+          const upd = _stampEdit({
+            ...rest
+          }, {
+            id: byId,
+            name: by
           });
+          delete upd.createdAt;
+          await _db.ref('/stockItems/' + key).update(upd);
           const snap = await _db.ref('/stockItems/' + key).get();
           return {
             item: {
@@ -1246,12 +1371,14 @@ async function api(action, payload = {}) {
         }
         const ref = _db.ref('/stockItems').push();
         const qty0 = Math.max(0, Number(item.qty) || 0);
-        const rec = {
+        const rec = _stampNew({
           ...item,
           qty: qty0,
-          createdAt: now,
-          updatedAt: now
-        };
+          createdAt: now
+        }, {
+          id: byId,
+          name: by
+        });
         delete rec.key;
         await ref.set(rec);
         let move = null;
@@ -1406,8 +1533,14 @@ async function api(action, payload = {}) {
           byId: byId || '',
           createdAt: now
         };
+        const w = _whoNow({
+          id: byId,
+          name: by
+        });
         await Promise.all([mRef.set(move), itemRef.update({
-          updatedAt: now
+          updatedAt: now,
+          updatedById: w.id,
+          updatedByName: w.name
         })]);
         return {
           move: {
@@ -1423,7 +1556,7 @@ async function api(action, payload = {}) {
           project
         } = payload;
         if (!project.id) project.id = await _nextId('projects', 'PJ', 3);
-        project.createdAt = new Date().toISOString();
+        _stampNew(project, payload.by);
         await _db.ref('/projects/' + project.id).set(project);
         return project;
       }
@@ -1434,6 +1567,8 @@ async function api(action, payload = {}) {
           patch
         } = payload;
         const before = (await _db.ref('/projects/' + id).get()).val() || {};
+        _stampEdit(patch, payload.by);
+        delete patch.createdAt;
         await _db.ref('/projects/' + id).update(patch);
         const cascade = patch && patch.name !== undefined && String(patch.name) !== String(before.name || '') ? await _cascadeProjectRename(before.name, patch.name) : {
           total: 0,
@@ -1450,7 +1585,7 @@ async function api(action, payload = {}) {
           user
         } = payload;
         if (!user.id) user.id = await _nextId('users', 'U', 3);
-        user.createdAt = new Date().toISOString();
+        _stampNew(user, payload.by);
         await _db.ref('/users/' + user.id).set(user);
         const safe = {
           ...user
@@ -1468,6 +1603,8 @@ async function api(action, payload = {}) {
           ...patch
         };
         if (!update.password) delete update.password;
+        _stampEdit(update, payload.by);
+        delete update.createdAt;
         await _db.ref('/users/' + id).update(update);
         return {
           updated: true
@@ -1522,6 +1659,7 @@ async function api(action, payload = {}) {
           cat
         } = payload;
         if (!cat.id) cat.id = await _nextId('categories', 'C', 2);
+        _stampNew(cat, payload.by);
         await _db.ref('/categories/' + cat.id).set(cat);
         return cat;
       }
@@ -1531,6 +1669,8 @@ async function api(action, payload = {}) {
           id,
           patch
         } = payload;
+        _stampEdit(patch, payload.by);
+        delete patch.createdAt;
         await _db.ref('/categories/' + id).update(patch);
         return {
           updated: true
@@ -1552,11 +1692,41 @@ async function api(action, payload = {}) {
     case 'updateMachine':
       {
         const {
-          id,
-          patch
+          id
         } = payload;
+        const patch = {
+          ...(payload.patch || {})
+        };
+        const fromForm = !!payload.base;
+        if (fromForm) {
+          const same = (x, y) => JSON.stringify(x == null ? null : x) === JSON.stringify(y == null ? null : y);
+          Object.keys(patch).forEach(k => {
+            if (same(patch[k], payload.base[k])) delete patch[k];
+          });
+          delete patch.transferHistory;
+        }
+        if (payload.appendTransfer) {
+          const fresh = (await _db.ref('/machines/' + id).get()).val() || {};
+          const arr = Array.isArray(fresh.transferHistory) ? fresh.transferHistory : Object.values(fresh.transferHistory || {});
+          patch.transferHistory = arr.concat([{
+            ...payload.appendTransfer,
+            from: fresh.project || 'ไม่ระบุ',
+            fromSubSite: fresh.subSite || ''
+          }]);
+        }
+        if (!Object.keys(patch).length) {
+          return {
+            updated: false,
+            stamp: null,
+            cascade: {
+              total: 0,
+              counts: {}
+            },
+            machine: (await _db.ref('/machines/' + id).get()).val()
+          };
+        }
         let stamp = null;
-        if (patch && (patch.name !== undefined || patch.code !== undefined)) {
+        if (fromForm || patch.name !== undefined || patch.code !== undefined) {
           const w = _whoNow(payload.by);
           stamp = {
             updatedById: w.id,
@@ -1579,10 +1749,13 @@ async function api(action, payload = {}) {
           total: 0,
           counts: {}
         };
+        const machine = (await _db.ref('/machines/' + id).get()).val();
         return {
           updated: true,
           stamp,
-          cascade
+          cascade,
+          machine,
+          applied: Object.keys(patch)
         };
       }
     case 'uploadPJ2Document':
@@ -1609,6 +1782,13 @@ async function api(action, payload = {}) {
         }
         repair.createdAt = repair.createdAt || new Date().toISOString();
         repair.updatedAt = new Date().toISOString();
+        {
+          const w = _whoNow();
+          repair.createdById = repair.createdById || w.id;
+          repair.createdByName = repair.createdByName || w.name;
+          repair.updatedById = w.id;
+          repair.updatedByName = w.name;
+        }
         repair.status = repair.status || 'new';
         repair.photos = Array.isArray(repair.photos) ? repair.photos.filter(Boolean).slice(0, 5) : [];
         const tlKey = _db.ref('/repairs/' + repair.id + '/timeline').push().key;
@@ -1933,6 +2113,12 @@ async function api(action, payload = {}) {
           when,
           items
         };
+        {
+          const w = _whoNow(by);
+          record.createdById = w.id;
+          record.createdByName = w.name;
+          record.createdAt = when;
+        }
         updates['/deliveryOrders/' + docKey] = record;
         if (Object.keys(mcUpdates).length) await _db.ref().update(mcUpdates);
         try {
@@ -2194,6 +2380,9 @@ async function api(action, payload = {}) {
           cancelledAt: when,
           cancelledBy: by || '',
           cancelReason: reason || '',
+          updatedAt: when,
+          updatedById: _whoNow(by).id,
+          updatedByName: _whoNow(by).name,
           stockRestored: !!restoreStock
         };
         Object.keys(mark).forEach(kk => {
@@ -2624,6 +2813,11 @@ async function api(action, payload = {}) {
         if (Array.isArray(clean.items) && !clean.items.length) throw new Error('ใบส่งของต้องมีอย่างน้อย 1 รายการ · ถ้าไม่ใช้แล้วให้ "ยกเลิก" ใบส่งของแทน');
         clean.updatedAt = when;
         clean.updatedBy = by || '';
+        {
+          const w = _whoNow(by);
+          clean.updatedById = w.id;
+          clean.updatedByName = w.name;
+        }
         Object.keys(clean).forEach(kk => {
           updates['/deliveryOrders/' + key + '/' + kk] = clean[kk];
         });
@@ -2658,6 +2852,8 @@ async function api(action, payload = {}) {
         const upd = {
           problems: problems || [],
           updatedAt: new Date().toISOString(),
+          updatedById: _whoNow(by).id,
+          updatedByName: _whoNow(by).name,
           ['timeline/' + tlKey]: {
             id: tlKey,
             status: status || '',
@@ -2684,9 +2880,16 @@ async function api(action, payload = {}) {
           ...patch
         };
         clean.updatedAt = new Date().toISOString();
+        {
+          const w = _whoNow(by);
+          clean.updatedById = w.id;
+          clean.updatedByName = w.name;
+        }
         delete clean.id;
         delete clean.running;
         delete clean.timeline;
+        delete clean.createdById;
+        delete clean.createdByName;
         const tlKey = _db.ref('/repairs/' + id + '/timeline').push().key;
         clean['timeline/' + tlKey] = {
           id: tlKey,
@@ -2716,6 +2919,11 @@ async function api(action, payload = {}) {
           if (extraPatch && extraPatch[k] !== undefined) clean[k] = extraPatch[k];
         });
         clean.updatedAt = new Date().toISOString();
+        {
+          const w = _whoNow(by);
+          clean.updatedById = w.id;
+          clean.updatedByName = w.name;
+        }
         if (status !== undefined) clean.status = status;
         if (cost !== undefined) clean.cost = cost;
         const tlKey = _db.ref('/repairs/' + id + '/timeline').push().key;
@@ -2826,6 +3034,8 @@ const ACT_LABELS = {
   deleteGeneralRecord: "ลบข้อมูลทั่วไป",
   requestDelete: "ส่งคำขออนุมัติลบ",
   restoreDeleted: "กู้คืนข้อมูลที่ถูกลบ",
+  syncAssetLocations: "อัปเดตตำแหน่งทรัพย์สินตามประวัติการย้าย",
+  mergeProjectName: "รวมชื่อโครงการเก่าเข้าโครงการที่มีอยู่",
   requestChange: "ส่งคำขออนุมัติแก้ไข",
   approveDelete: "อนุมัติคำขอ",
   rejectDelete: "ไม่อนุมัติคำขอ"
@@ -2923,7 +3133,7 @@ window.api = async function (action, payload = {}) {
   return res;
 };
 
-/* ---- block 2 (ต้นฉบับบรรทัด 2497) ---- */
+/* ---- block 2 (ต้นฉบับบรรทัด 2625) ---- */
 const STATUSES = [{
   key: "new",
   label: "ใหม่",
@@ -3815,7 +4025,7 @@ window.extractKeywords = function (text) {
   return found.concat(out);
 };
 
-/* ---- block 3 (ต้นฉบับบรรทัด 2983) ---- */
+/* ---- block 3 (ต้นฉบับบรรทัด 3111) ---- */
 const DELREQ_SEEN_KEY = "rms_delreq_seen";
 window.__DELREQ = {
   list: [],
@@ -3970,7 +4180,7 @@ window.__DELREQ = {
   }
 };
 
-/* ---- block 4 (ต้นฉบับบรรทัด 3113) ---- */
+/* ---- block 4 (ต้นฉบับบรรทัด 3241) ---- */
 const JOBALERT_ROLES = ["Admin", "Technician"];
 const JOBALERT_HOURS = [8, 11, 13, 17];
 const JOBALERT_SEEN = "rms_jobalert_seen";
@@ -4152,10 +4362,10 @@ window.__JOBALERT = {
   }
 };
 
-/* ---- block 5 (ต้นฉบับบรรทัด 3258) ---- */
+/* ---- block 5 (ต้นฉบับบรรทัด 3386) ---- */
 
 
-/* ---- block 6 (ต้นฉบับบรรทัด 3261) ---- */
+/* ---- block 6 (ต้นฉบับบรรทัด 3389) ---- */
 const FCM_VAPID_KEY = "";
 const FCM_ON_KEY = "rms_fcm_on";
 window.__FCM = {
@@ -4333,7 +4543,7 @@ window.__FCM = {
   }
 };
 
-/* ---- block 7 (ต้นฉบับบรรทัด 3388) ---- */
+/* ---- block 7 (ต้นฉบับบรรทัด 3516) ---- */
 window.NOTIFY_ROLES = ["Admin", "Technician"];
 window.askNotifyPermission = function (user) {
   try {
@@ -4428,9 +4638,64 @@ window.__ASSETSYNC = {
     this.live = false;
   }
 };
+window.fmtStamp = function (v) {
+  if (!v) return "";
+  const d = new Date(v);
+  if (isNaN(d)) return String(v);
+  return `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}/${d.getFullYear() + 543} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+};
+window.repairStamp = function (r) {
+  if (!r) return null;
+  const tl = Array.isArray(r.timeline) ? r.timeline.filter(t => t && t.when) : [];
+  const last = tl.length > 1 ? tl.slice().sort((a, b) => new Date(a.when) - new Date(b.when))[tl.length - 1] : null;
+  return {
+    createdByName: r.createdByName || r.reporterName || "",
+    createdAt: r.createdAt,
+    updatedByName: r.updatedByName || last && last.by || "",
+    updatedAt: r.updatedByName ? r.updatedAt : last && last.when || r.updatedAt
+  };
+};
+window.RecordStamp = function ({
+  r,
+  style,
+  inline
+}) {
+  if (!r) return null;
+  const add = r.createdByName || r.createdAt ? {
+    n: r.createdByName,
+    t: r.createdAt
+  } : null;
+  const updT = r.updatedAt ? new Date(r.updatedAt).getTime() : 0,
+    addT = r.createdAt ? new Date(r.createdAt).getTime() : 0;
+  const upd = (r.updatedByName || r.updatedAt) && !(addT && updT && Math.abs(updT - addT) < 60000 && (r.updatedByName || "") === (r.createdByName || "")) ? {
+    n: r.updatedByName,
+    t: r.updatedAt
+  } : null;
+  if (!add && !upd) return null;
+  const line = (icon, label, x) => React.createElement("div", {
+    style: {
+      whiteSpace: inline ? "nowrap" : "normal"
+    }
+  }, React.createElement("i", {
+    className: `fa-solid ${icon}`,
+    style: {
+      marginRight: 4,
+      opacity: .7
+    }
+  }), label, " ", x.n || "—", x.t ? ` · ${window.fmtStamp(x.t)}` : "");
+  return React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: "var(--muted)",
+      lineHeight: 1.45,
+      marginTop: 4,
+      ...(style || {})
+    }
+  }, add && line("fa-user-plus", "เพิ่ม:", add), upd && line("fa-user-pen", "แก้ไขล่าสุด:", upd));
+};
 window.recordByText = function (r, short) {
   if (!r) return "";
-  const d = v => v ? window.__DATA.fmtDate ? window.__DATA.fmtDate(v) : String(v).slice(0, 10) : "";
+  const d = v => v ? window.fmtStamp(v) : "";
   const add = r.createdByName ? `เพิ่มโดย ${r.createdByName}${!short && r.createdAt ? ` · ${d(r.createdAt)}` : ""}` : "";
   const upd = r.updatedByName && (!short || !r.createdByName || r.updatedByName !== r.createdByName) ? `แก้ไขล่าสุดโดย ${r.updatedByName}${!short && r.updatedAt ? ` · ${d(r.updatedAt)}` : ""}` : "";
   return [add, upd].filter(Boolean).join(" · ");
@@ -5194,7 +5459,7 @@ window.deleteWithApproval = async function (opts) {
   return false;
 };
 
-/* ---- block 8 (ต้นฉบับบรรทัด 3901) ---- */
+/* ---- block 8 (ต้นฉบับบรรทัด 4063) ---- */
 const DELREQ_STATUS = {
   pending: {
     label: "รออนุมัติ",
@@ -6008,7 +6273,7 @@ function DeleteApprovals({
 }
 window.DeleteApprovals = DeleteApprovals;
 
-/* ---- block 9 (ต้นฉบับบรรทัด 4251) ---- */
+/* ---- block 9 (ต้นฉบับบรรทัด 4413) ---- */
 const {
   useState,
   useEffect,
@@ -6257,7 +6522,7 @@ Object.assign(window, {
   simulate
 });
 
-/* ---- block 10 (ต้นฉบับบรรทัด 4354) ---- */
+/* ---- block 10 (ต้นฉบับบรรทัด 4516) ---- */
 function InstallAppButton() {
   const [, force] = React.useReducer(x => x + 1, 0);
   const [busy, setBusy] = React.useState(false);
@@ -6485,7 +6750,7 @@ function Login({
 }
 window.Login = Login;
 
-/* ---- block 11 (ต้นฉบับบรรทัด 4537) ---- */
+/* ---- block 11 (ต้นฉบับบรรทัด 4699) ---- */
 function sigCanvasToDataUrl(src, dropWhite) {
   const w = src.width,
     h = src.height;
@@ -7689,7 +7954,7 @@ function Sidebar({
 }
 window.Sidebar = Sidebar;
 
-/* ---- block 12 (ต้นฉบับบรรทัด 4978) ---- */
+/* ---- block 12 (ต้นฉบับบรรทัด 5140) ---- */
 function Projects({
   user
 }) {
@@ -7793,6 +8058,92 @@ function Projects({
     });
     if (done) setRows(rows.filter(x => x.id !== p.id));
   };
+  const canMerge = ["Admin", "Director", "Officer"].includes(user.role);
+  const [orphanTick, setOrphanTick] = React.useState(0);
+  const orphans = React.useMemo(() => {
+    const D = window.__DATA,
+      names = new Set((D.projects || []).map(p => p.name)),
+      m = {};
+    const hit = (n, label) => {
+      if (!n || names.has(n)) return;
+      (m[n] = m[n] || {})[label] = ((m[n] || {})[label] || 0) + 1;
+    };
+    (D.machines || []).forEach(x => hit(x.project, "เครื่องจักร"));
+    (D.repairs || []).forEach(x => hit(x.project, "ใบแจ้งซ่อม"));
+    (D.users || []).forEach(u => (Array.isArray(u.projects) ? u.projects : []).forEach(n => hit(n, "สิทธิ์ผู้ใช้")));
+    (D.withdrawals || []).forEach(x => hit(x.project, "ใบเบิก"));
+    (D.assetRegistry || []).forEach(x => hit(x.site, "ทรัพย์สิน"));
+    return Object.entries(m).map(([name, c]) => ({
+      name,
+      c,
+      total: Object.values(c).reduce((a, b) => a + b, 0)
+    })).sort((a, b) => b.total - a.total);
+  }, [rows, orphanTick]);
+  const guessProject = name => {
+    const norm = t => String(t || "").replace(/[\s()\-.]/g, "").replace(/ต/g, "ศ").toLowerCase();
+    const all = (window.__DATA.projects || []).map(p => p.name);
+    return all.find(n => norm(n) === norm(name)) || all.find(n => norm(n).includes(norm(name)) || norm(name).includes(norm(n))) || "";
+  };
+  const mergeOrphan = async o => {
+    const esc = v => String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    const opts = (window.__DATA.projects || []).map(p => p.name);
+    const guess = guessProject(o.name);
+    const r = await Swal.fire({
+      title: "รวมเข้ากับโครงการ",
+      icon: "question",
+      width: 560,
+      html: `<div style="text-align:left;font-size:13.5px">ชื่อเดิม <b style="color:#B91C1C">${esc(o.name)}</b> ไม่มีในรายการโครงการ แต่ยังถูกใช้อยู่ใน ${esc(Object.entries(o.c).map(([k, n]) => `${k} ${n}`).join(" · "))}<br/><br/>เลือกโครงการที่ถูกต้อง ระบบจะเปลี่ยนชื่อเดิมเป็นชื่อนี้ในทุกรายการที่ลิงก์อยู่ (รวมทรัพย์สิน ใบส่งของ สต๊อก และประวัติการย้าย)</div>`,
+      input: "select",
+      inputOptions: Object.fromEntries(opts.map(n => [n, n])),
+      inputValue: guess,
+      inputPlaceholder: "— เลือกโครงการ —",
+      inputValidator: v => !v ? "กรุณาเลือกโครงการ" : null,
+      showCancelButton: true,
+      confirmButtonText: "รวมชื่อ",
+      cancelButtonText: "ยกเลิก",
+      confirmButtonColor: "#1E40AF"
+    });
+    if (!r.isConfirmed) return;
+    Swal.fire({
+      title: "กำลังอัปเดตข้อมูลที่ลิงก์อยู่...",
+      allowOutsideClick: false,
+      didOpen: () => Swal.showLoading()
+    });
+    try {
+      const res = await window.api("mergeProjectName", {
+        oldName: o.name,
+        newName: r.value,
+        by: {
+          id: user.id,
+          name: user.name,
+          role: user.role
+        }
+      });
+      try {
+        await window.__DATA.bootstrap();
+      } catch (e) {}
+      window.__DATA.siteStock = null;
+      window.__DATA.generalRecords = null;
+      if (!(window.__ASSETSYNC && window.__ASSETSYNC.live)) {
+        window.__DATA.assetRegistry = null;
+        window.__DATA.deliveryOrders = null;
+      }
+      window.dispatchEvent(new Event("rms-user-updated"));
+      setOrphanTick(t => t + 1);
+      const sum = window.cascadeSummary(res);
+      Swal.fire({
+        icon: "success",
+        title: "รวมชื่อโครงการแล้ว",
+        html: sum ? `<span style="font-size:13px;color:#64748B">${esc(sum)}</span>` : "ไม่มีรายการที่ต้องแก้"
+      });
+    } catch (err) {
+      Swal.fire({
+        icon: "error",
+        title: "รวมชื่อไม่สำเร็จ",
+        text: err.message
+      });
+    }
+  };
   const STATUS_COLOR = {
     active: "#10B981",
     inactive: "#94A3B8"
@@ -7827,7 +8178,66 @@ function Projects({
     })
   }, React.createElement("i", {
     className: "fa-solid fa-plus"
-  }), " \u0E40\u0E1E\u0E34\u0E48\u0E21\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23")), React.createElement("div", {
+  }), " \u0E40\u0E1E\u0E34\u0E48\u0E21\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23")), canMerge && orphans.length > 0 && React.createElement("div", {
+    style: {
+      margin: "0 16px 12px",
+      padding: "10px 14px",
+      border: "1px solid #FDE68A",
+      background: "#FFFBEB",
+      borderRadius: 10,
+      display: "grid",
+      gap: 8
+    }
+  }, React.createElement("div", {
+    style: {
+      fontSize: 13
+    }
+  }, React.createElement("i", {
+    className: "fa-solid fa-triangle-exclamation",
+    style: {
+      color: "#B45309",
+      marginRight: 6
+    }
+  }), React.createElement("b", null, "\u0E0A\u0E37\u0E48\u0E2D\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23\u0E17\u0E35\u0E48\u0E44\u0E21\u0E48\u0E21\u0E35\u0E43\u0E19\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23 \u0E41\u0E15\u0E48\u0E22\u0E31\u0E07\u0E16\u0E39\u0E01\u0E43\u0E0A\u0E49\u0E2D\u0E22\u0E39\u0E48\u0E43\u0E19\u0E02\u0E49\u0E2D\u0E21\u0E39\u0E25"), " ", React.createElement("span", {
+    style: {
+      color: "var(--muted)"
+    }
+  }, "\xB7 \u0E02\u0E49\u0E2D\u0E21\u0E39\u0E25\u0E40\u0E2B\u0E25\u0E48\u0E32\u0E19\u0E35\u0E49\u0E08\u0E30\u0E44\u0E21\u0E48\u0E02\u0E36\u0E49\u0E19\u0E40\u0E21\u0E37\u0E48\u0E2D\u0E01\u0E23\u0E2D\u0E07\u0E15\u0E32\u0E21\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23")), orphans.map(o => React.createElement("div", {
+    key: o.name,
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 10,
+      flexWrap: "wrap",
+      fontSize: 13
+    }
+  }, React.createElement("span", {
+    style: {
+      fontWeight: 600,
+      color: "#B91C1C"
+    }
+  }, o.name), React.createElement("span", {
+    style: {
+      color: "var(--muted)"
+    }
+  }, Object.entries(o.c).map(([k, n]) => `${k} ${n}`).join(" · ")), guessProject(o.name) && React.createElement("span", {
+    style: {
+      color: "var(--muted)"
+    }
+  }, "\u2192 \u0E19\u0E48\u0E32\u0E08\u0E30\u0E40\u0E1B\u0E47\u0E19 ", React.createElement("b", {
+    style: {
+      color: "var(--text)"
+    }
+  }, guessProject(o.name))), React.createElement("div", {
+    style: {
+      flex: 1
+    }
+  }), React.createElement("button", {
+    className: "btn btn-sm btn-primary",
+    onClick: () => mergeOrphan(o)
+  }, React.createElement("i", {
+    className: "fa-solid fa-code-merge"
+  }), " \u0E23\u0E27\u0E21\u0E40\u0E02\u0E49\u0E32\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23")))), React.createElement("div", {
     className: "table-wrap"
   }, React.createElement("table", {
     className: "data"
@@ -7910,7 +8320,9 @@ function Projects({
         alignItems: "center",
         gap: 8
       }
-    }, React.createElement("span", null, p.name), window.hasLatLng(p) ? React.createElement("i", {
+    }, React.createElement("span", null, p.name, React.createElement(window.RecordStamp, {
+      r: p
+    })), window.hasLatLng(p) ? React.createElement("i", {
       className: "fa-solid fa-location-dot",
       title: `ปักหมุดแล้ว · ${Number(p.lat).toFixed(5)}, ${Number(p.lng).toFixed(5)}`,
       style: {
@@ -8365,7 +8777,7 @@ function ProjectForm({
 }
 window.Projects = Projects;
 
-/* ---- block 13 (ต้นฉบับบรรทัด 5251) ---- */
+/* ---- block 13 (ต้นฉบับบรรทัด 5471) ---- */
 window.parseLatLng = function (text) {
   const s = String(text || "").trim();
   if (!s) return null;
@@ -8762,7 +9174,7 @@ function JobCard({
 }
 window.JobCard = JobCard;
 
-/* ---- block 14 (ต้นฉบับบรรทัด 5497) ---- */
+/* ---- block 14 (ต้นฉบับบรรทัด 5717) ---- */
 function Dashboard({
   user,
   goTo
@@ -10400,7 +10812,7 @@ function Dashboard({
 }
 window.Dashboard = Dashboard;
 
-/* ---- block 15 (ต้นฉบับบรรทัด 6157) ---- */
+/* ---- block 15 (ต้นฉบับบรรทัด 6377) ---- */
 function Repairs({
   user
 }) {
@@ -10797,7 +11209,10 @@ function Repairs({
       color: "var(--muted)",
       whiteSpace: "nowrap"
     }
-  }, window.__DATA.fmtDate(r.createdAt)), React.createElement("td", null, React.createElement("div", {
+  }, window.__DATA.fmtDate(r.createdAt), React.createElement(window.RecordStamp, {
+    r: window.repairStamp(r),
+    inline: true
+  })), React.createElement("td", null, React.createElement("div", {
     className: "cell-title"
   }, React.createElement(ProblemLines, {
     title: r.title,
@@ -12247,7 +12662,17 @@ function RepairDetail({
     className: "v"
   }, React.createElement(Badge, {
     status: r.status
-  })))), r.parts && r.parts.length > 0 && React.createElement("div", {
+  }))), React.createElement("div", {
+    className: "full"
+  }, React.createElement("div", {
+    className: "k"
+  }, "\u0E1A\u0E31\u0E19\u0E17\u0E36\u0E01 / \u0E41\u0E01\u0E49\u0E44\u0E02\u0E25\u0E48\u0E32\u0E2A\u0E38\u0E14"), React.createElement(window.RecordStamp, {
+    r: window.repairStamp(r),
+    style: {
+      fontSize: 12.5,
+      color: "var(--text)"
+    }
+  }))), r.parts && r.parts.length > 0 && React.createElement("div", {
     style: {
       marginTop: 18,
       border: "1px solid var(--line)",
@@ -13691,7 +14116,7 @@ window.RepairDetail = RepairDetail;
 window.EditRepairModal = EditRepairModal;
 window.AssessModal = AssessModal;
 
-/* ---- block 16 (ต้นฉบับบรรทัด 7378) ---- */
+/* ---- block 16 (ต้นฉบับบรรทัด 7599) ---- */
 function Users({
   user
 }) {
@@ -13901,7 +14326,9 @@ function Users({
     }
   }, u.username)), React.createElement("td", null, React.createElement(Avatar, {
     name: u.name
-  }), u.name), React.createElement("td", {
+  }), u.name, React.createElement(window.RecordStamp, {
+    r: u
+  })), React.createElement("td", {
     className: "hide-on-mobile"
   }, React.createElement("span", {
     className: "badge",
@@ -14263,7 +14690,7 @@ function UserForm({
 }
 window.Users = Users;
 
-/* ---- block 17 (ต้นฉบับบรรทัด 7562) ---- */
+/* ---- block 17 (ต้นฉบับบรรทัด 7783) ---- */
 function Categories({
   user
 }) {
@@ -14392,7 +14819,9 @@ function Categories({
       style: {
         fontWeight: 500
       }
-    }, c.name), React.createElement("td", {
+    }, c.name, React.createElement(window.RecordStamp, {
+      r: c
+    })), React.createElement("td", {
       className: "hide-on-mobile"
     }, React.createElement("span", {
       className: "mono",
@@ -14526,7 +14955,7 @@ function CatForm({
 }
 window.Categories = Categories;
 
-/* ---- block 18 (ต้นฉบับบรรทัด 7650) ---- */
+/* ---- block 18 (ต้นฉบับบรรทัด 7871) ---- */
 function gdriveThumb(url, sz = 600) {
   if (!url) return null;
   let m = url.match(/\/d\/([a-zA-Z0-9_-]+)/);
@@ -15417,6 +15846,7 @@ function Machines({
             payload: {
               id: form.id,
               patch: form,
+              base: edit && edit.m || before,
               by: {
                 id: user.id,
                 name: user.name
@@ -15436,12 +15866,16 @@ function Machines({
           patch: {
             ...form
           },
+          base: edit && edit.m || (window.__DATA.machines || []).find(x => x.id === form.id) || null,
           by: {
             id: user.id,
             name: user.name
           }
         });
-        const saved = {
+        const saved = res && res.machine ? {
+          ...res.machine,
+          id: form.id
+        } : {
           ...form,
           ...(res && res.stamp || {})
         };
@@ -15524,20 +15958,23 @@ function Machines({
       by: user.name,
       note: note || ""
     };
-    const transferHistory = [...(machine.transferHistory || []), entry];
     const patch = {
       project: toProject,
-      subSite: toSubSite || "",
-      transferHistory
+      subSite: toSubSite || ""
     };
     try {
-      await window.api("updateMachine", {
+      const res = await window.api("updateMachine", {
         id: machine.id,
-        patch
+        patch,
+        appendTransfer: entry
       });
-      const updated = {
+      const updated = res && res.machine ? {
+        ...res.machine,
+        id: machine.id
+      } : {
         ...machine,
-        ...patch
+        ...patch,
+        transferHistory: [...(machine.transferHistory || []), entry]
       };
       setRows(rows.map(x => x.id === machine.id ? updated : x));
       syncCache(all => all.map(x => x.id === machine.id ? updated : x));
@@ -15799,19 +16236,12 @@ function Machines({
         marginTop: 1,
         opacity: .75
       }
-    }, m.serial), m.createdByName && React.createElement("div", {
-      className: "m",
+    }, m.serial), React.createElement(window.RecordStamp, {
+      r: m,
       style: {
-        fontSize: 11,
-        marginTop: 1,
-        opacity: .7
+        marginTop: 1
       }
-    }, React.createElement("i", {
-      className: "fa-solid fa-user-pen",
-      style: {
-        marginRight: 4
-      }
-    }), "\u0E40\u0E1E\u0E34\u0E48\u0E21\u0E42\u0E14\u0E22 ", m.createdByName), React.createElement("div", {
+    }), React.createElement("div", {
       className: "meta"
     }, React.createElement("span", null, React.createElement("i", {
       className: "fa-solid fa-diagram-project"
@@ -17074,14 +17504,16 @@ function MachineDetail({
     className: "v"
   }, m.driverName || "—")), React.createElement("div", null, React.createElement("div", {
     className: "k"
-  }, "\u0E40\u0E1E\u0E34\u0E48\u0E21\u0E02\u0E49\u0E2D\u0E21\u0E39\u0E25\u0E42\u0E14\u0E22"), React.createElement("div", {
+  }, "\u0E40\u0E1E\u0E34\u0E48\u0E21 / \u0E41\u0E01\u0E49\u0E44\u0E02\u0E25\u0E48\u0E32\u0E2A\u0E38\u0E14"), React.createElement("div", {
     className: "v"
-  }, m.createdByName ? React.createElement(React.Fragment, null, m.createdByName, m.createdAt ? React.createElement("span", {
+  }, m.createdByName || m.updatedByName ? React.createElement(window.RecordStamp, {
+    r: m,
     style: {
-      color: "var(--muted)",
-      fontSize: 12
+      fontSize: 12.5,
+      color: "var(--text)",
+      marginTop: 0
     }
-  }, " \xB7 ", window.__DATA.fmtDate(m.createdAt)) : null) : React.createElement("span", {
+  }) : React.createElement("span", {
     style: {
       color: "var(--muted)"
     }
@@ -17756,7 +18188,7 @@ function MachineDetail({
 }
 window.Machines = Machines;
 
-/* ---- block 19 (ต้นฉบับบรรทัด 8659) ---- */
+/* ---- block 19 (ต้นฉบับบรรทัด 8879) ---- */
 function WithdrawalLogo() {
   return React.createElement("svg", {
     className: "paper-logo",
@@ -18435,7 +18867,10 @@ function Withdrawals({
       key: doc.key || doc.docNo
     }, React.createElement("td", null, React.createElement("span", {
       className: "ticket-id"
-    }, doc.docNo || "-")), React.createElement("td", null, doc.docDate || "-"), React.createElement("td", null, doc.project || doc.department || "-", doc.department && doc.project && doc.department !== doc.project && React.createElement("div", {
+    }, doc.docNo || "-"), React.createElement(window.RecordStamp, {
+      r: doc,
+      inline: true
+    })), React.createElement("td", null, doc.docDate || "-"), React.createElement("td", null, doc.project || doc.department || "-", doc.department && doc.project && doc.department !== doc.project && React.createElement("div", {
       style: {
         fontSize: 12,
         color: "var(--muted)"
@@ -19498,7 +19933,9 @@ function SiteStock({
       style: {
         display: "inline"
       }
-    }, i.name), i.category && React.createElement("div", {
+    }, i.name), React.createElement(window.RecordStamp, {
+      r: i
+    }), i.category && React.createElement("div", {
       style: {
         fontSize: 12,
         color: "var(--muted)"
@@ -21922,7 +22359,7 @@ function MachineTransferHistory({
   }, "\u0E44\u0E21\u0E48\u0E1E\u0E1A\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22"), React.createElement("div", null, "\u0E22\u0E31\u0E07\u0E44\u0E21\u0E48\u0E21\u0E35\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23\u0E23\u0E30\u0E2B\u0E27\u0E48\u0E32\u0E07\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23"))))))));
 }
 
-/* ---- block 20 (ต้นฉบับบรรทัด 10021) ---- */
+/* ---- block 20 (ต้นฉบับบรรทัด 10241) ---- */
 function ReporterDashboard({
   user,
   goTo
@@ -23264,7 +23701,7 @@ Object.assign(window, {
   MyRepairs
 });
 
-/* ---- block 21 (ต้นฉบับบรรทัด 10412) ---- */
+/* ---- block 21 (ต้นฉบับบรรทัด 10632) ---- */
 const ASSET_NO_NAME = "— ไม่ระบุชื่อ —";
 const fmtQtyUnits = byUnit => Object.entries(byUnit).map(([u, n]) => `${n.toLocaleString("th-TH")}${u ? " " + u : ""}`).join(" + ") || "0";
 function summarizeAssetsByName(list) {
@@ -23334,6 +23771,14 @@ async function exportAssetsExcel(list) {
         "ผู้ถือครอง": r.holder || "",
         "สถานที่ (โครงการ)": r.site || "",
         "ไซต์งานย่อย": r.subSite || "",
+        "ย้ายล่าสุดมาจาก": (() => {
+          const la = window.lastArrival(r);
+          return la && (la.from || la.fromSubSite) ? [la.from, la.fromSubSite].filter(Boolean).join(" · ") : "";
+        })(),
+        "วันที่ย้ายล่าสุด": (() => {
+          const la = window.lastArrival(r);
+          return la && la.when ? window.fmtDateTH ? window.fmtDateTH(la.when) : String(la.when).slice(0, 10) : "";
+        })(),
         "วันที่รับเข้า": String(r.receivedAt || "").slice(0, 10),
         "จำนวนรูป": photos.length,
         "ลิงก์รูปที่ 1": photos[0] || "",
@@ -23432,6 +23877,68 @@ function AssetRegistry({
       alive = false;
     };
   }, [rows]);
+  const locFixes = React.useMemo(() => {
+    const out = {};
+    (rows || []).forEach(r => {
+      const fx = window.assetLocationFix(r);
+      if (fx) out[r.key] = fx;
+    });
+    return out;
+  }, [rows]);
+  const locFixCount = Object.keys(locFixes).length;
+  const [syncing, setSyncing] = React.useState(false);
+  const syncLocations = async () => {
+    const list = (rows || []).filter(r => locFixes[r.key]);
+    if (!list.length) return;
+    const esc = v => String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    const loc = (site, sub) => site ? `${esc(window.projectShort(site))}${sub ? ` · ${esc(sub)}` : ""}` : "—";
+    const lines = list.slice(0, 40).map(r => {
+      const fx = locFixes[r.key];
+      return `<div style="padding:4px 0;border-bottom:1px dashed #E2E8F0"><b>${esc(r.assetCode || "ไม่มีรหัส")}</b> ${esc(r.name)}<br/><span style="color:#B91C1C">${loc(fx.fromSite, fx.fromSubSite)}</span> → <span style="color:#047857;font-weight:600">${loc(fx.site, fx.subSite)}</span>${fx.docNo ? ` <span style="color:#64748B">(${esc(fx.docNo)})</span>` : ""}</div>`;
+    }).join("");
+    const c = await Swal.fire({
+      title: `อัปเดตตำแหน่ง ${list.length} รายการ?`,
+      icon: "question",
+      width: 620,
+      html: `<div style="text-align:left;font-size:13px;max-height:340px;overflow:auto">${lines}${list.length > 40 ? `<div style="color:#64748B;padding-top:6px">… และอีก ${list.length - 40} รายการ</div>` : ""}</div>
+            <div style="font-size:12px;color:#64748B;margin-top:10px;text-align:left">ตั้งโครงการ/ไซต์งานย่อยของแต่ละรายการให้ตรงกับประวัติการย้ายล่าสุด · ไม่แตะรายการที่มีคนแก้ไขเองหลังย้าย</div>`,
+      showCancelButton: true,
+      confirmButtonText: "อัปเดตทะเบียน",
+      cancelButtonText: "ยกเลิก",
+      confirmButtonColor: "#1E40AF"
+    });
+    if (!c.isConfirmed) return;
+    setSyncing(true);
+    try {
+      const res = await window.api("syncAssetLocations", {
+        keys: list.map(r => r.key),
+        by: {
+          id: user.id,
+          name: user.name
+        }
+      });
+      if (!(window.__ASSETSYNC && window.__ASSETSYNC.live)) {
+        window.__DATA.assetRegistry = null;
+        setRows(null);
+      }
+      Swal.fire({
+        icon: "success",
+        title: `อัปเดตตำแหน่งแล้ว ${res.updated} รายการ`,
+        timer: 1800,
+        showConfirmButton: false,
+        toast: true,
+        position: "top-end"
+      });
+    } catch (e) {
+      Swal.fire({
+        icon: "error",
+        title: "อัปเดตไม่สำเร็จ",
+        text: e.message
+      });
+    } finally {
+      setSyncing(false);
+    }
+  };
   const machineRows = React.useMemo(() => (window.__DATA.machines || []).map(m => ({
     key: "MC:" + m.id,
     __src: "machine",
@@ -23581,19 +24088,9 @@ function AssetRegistry({
     className: "desc"
   }, React.createElement("span", {
     className: "mono"
-  }, "S/N ", r.serial)), (r.createdByName || r.updatedByName) && React.createElement("div", {
-    className: "desc",
-    style: {
-      fontSize: 11,
-      opacity: .8
-    },
-    title: window.recordByText(r)
-  }, React.createElement("i", {
-    className: "fa-solid fa-user-pen",
-    style: {
-      marginRight: 4
-    }
-  }), window.recordByText(r, true))), (r.photos || []).filter(Boolean).length > 0 && React.createElement("div", {
+  }, "S/N ", r.serial)), React.createElement(window.RecordStamp, {
+    r: r
+  })), (r.photos || []).filter(Boolean).length > 0 && React.createElement("div", {
     style: {
       display: "flex",
       gap: 4,
@@ -23670,7 +24167,43 @@ function AssetRegistry({
   }, React.createElement(SubSiteTag, {
     value: r.subSite,
     project: r.site
-  })), (r.transferHistory || []).length > 0 && r.__src !== "machine" && React.createElement("button", {
+  })), (() => {
+    const la = window.lastArrival(r);
+    return la && (la.from || la.fromSubSite) ? React.createElement("div", {
+      style: {
+        fontSize: 11.5,
+        color: "var(--muted)",
+        marginTop: 4,
+        lineHeight: 1.4
+      },
+      title: `ย้ายล่าสุด${la.docNo ? ` · ใบส่งของ ${la.docNo}` : ""}${la.partial && la.qty ? ` · ย้ายมา ${la.qty} หน่วย (บางส่วน)` : ""}`
+    }, React.createElement("i", {
+      className: "fa-solid fa-arrow-turn-up",
+      style: {
+        transform: "rotate(90deg)",
+        marginRight: 5,
+        color: "#7C3AED",
+        fontSize: 10
+      }
+    }), "\u0E21\u0E32\u0E08\u0E32\u0E01 ", React.createElement("span", {
+      style: {
+        color: "var(--text)",
+        fontWeight: 500
+      }
+    }, la.from ? window.projectShort(la.from) : "—", la.fromSubSite ? ` · ${la.fromSubSite}` : ""), la.when && React.createElement("span", null, " \xB7 ", window.fmtDateTH ? window.fmtDateTH(la.when) : String(la.when).slice(0, 10))) : null;
+  })(), locFixes[r.key] && React.createElement("div", {
+    style: {
+      fontSize: 11.5,
+      color: "#B45309",
+      marginTop: 3
+    },
+    title: `ประวัติการย้ายล่าสุด${locFixes[r.key].docNo ? ` (${locFixes[r.key].docNo})` : ""} ระบุว่าอยู่ที่ ${locFixes[r.key].site}${locFixes[r.key].subSite ? ` · ${locFixes[r.key].subSite}` : ""}`
+  }, React.createElement("i", {
+    className: "fa-solid fa-location-crosshairs",
+    style: {
+      marginRight: 4
+    }
+  }), "\u0E15\u0E32\u0E21\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34: ", window.projectShort(locFixes[r.key].site), locFixes[r.key].subSite ? ` · ${locFixes[r.key].subSite}` : ""), (r.transferHistory || []).length > 0 && r.__src !== "machine" && React.createElement("button", {
     className: "ia",
     title: "\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22",
     onClick: () => setHistory(r),
@@ -23983,7 +24516,52 @@ function AssetRegistry({
     })
   }, React.createElement("i", {
     className: "fa-solid fa-plus"
-  }), " \u0E40\u0E1E\u0E34\u0E48\u0E21\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19")), React.createElement("div", {
+  }), " \u0E40\u0E1E\u0E34\u0E48\u0E21\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19")), canEdit && locFixCount > 0 && React.createElement("div", {
+    style: {
+      margin: "0 16px 12px",
+      padding: "10px 14px",
+      border: "1px solid #FDE68A",
+      background: "#FFFBEB",
+      borderRadius: 10,
+      display: "flex",
+      alignItems: "center",
+      gap: 10,
+      flexWrap: "wrap"
+    }
+  }, React.createElement("i", {
+    className: "fa-solid fa-triangle-exclamation",
+    style: {
+      color: "#B45309"
+    }
+  }), React.createElement("div", {
+    style: {
+      flex: 1,
+      minWidth: 240,
+      fontSize: 13
+    }
+  }, React.createElement("b", null, locFixCount.toLocaleString("th-TH"), " \u0E23\u0E32\u0E22\u0E01\u0E32\u0E23"), " \u0E15\u0E33\u0E41\u0E2B\u0E19\u0E48\u0E07\u0E43\u0E19\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E44\u0E21\u0E48\u0E15\u0E23\u0E07\u0E01\u0E31\u0E1A\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22\u0E25\u0E48\u0E32\u0E2A\u0E38\u0E14", React.createElement("span", {
+    style: {
+      color: "var(--muted)"
+    }
+  }, " \xB7 \u0E40\u0E0A\u0E48\u0E19 \u0E22\u0E49\u0E32\u0E22\u0E44\u0E1B\u0E44\u0E0B\u0E15\u0E4C\u0E07\u0E32\u0E19\u0E22\u0E48\u0E2D\u0E22\u0E41\u0E25\u0E49\u0E27\u0E41\u0E15\u0E48\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E22\u0E31\u0E07\u0E44\u0E21\u0E48\u0E41\u0E2A\u0E14\u0E07\u0E44\u0E0B\u0E15\u0E4C (\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23\u0E17\u0E35\u0E48\u0E44\u0E21\u0E48\u0E15\u0E23\u0E07\u0E21\u0E35\u0E44\u0E2D\u0E04\u0E2D\u0E19 ", React.createElement("i", {
+    className: "fa-solid fa-location-crosshairs",
+    style: {
+      color: "#B45309"
+    }
+  }), ")")), React.createElement("button", {
+    className: "btn btn-sm btn-primary",
+    disabled: syncing,
+    onClick: syncLocations
+  }, syncing ? React.createElement(React.Fragment, null, React.createElement("div", {
+    className: "spinner",
+    style: {
+      width: 13,
+      height: 13,
+      borderWidth: 2
+    }
+  }), " \u0E01\u0E33\u0E25\u0E31\u0E07\u0E2D\u0E31\u0E1B\u0E40\u0E14\u0E15...") : React.createElement(React.Fragment, null, React.createElement("i", {
+    className: "fa-solid fa-arrows-rotate"
+  }), " \u0E2D\u0E31\u0E1B\u0E40\u0E14\u0E15\u0E15\u0E32\u0E21\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22"))), React.createElement("div", {
     style: {
       display: "flex",
       alignItems: "center",
@@ -24250,7 +24828,33 @@ function AssetHistoryModal({
     }
   }, React.createElement("span", {
     className: "ticket-id"
-  }, asset.assetCode || asset.id), " ", asset.name), React.createElement("div", {
+  }, asset.assetCode || asset.id || "ไม่มีรหัส"), " ", asset.name, React.createElement("div", {
+    style: {
+      marginTop: 6
+    }
+  }, "\u0E15\u0E33\u0E41\u0E2B\u0E19\u0E48\u0E07\u0E43\u0E19\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E15\u0E2D\u0E19\u0E19\u0E35\u0E49: ", React.createElement("b", {
+    style: {
+      color: "var(--text)"
+    }
+  }, asset.site ? window.projectShort(asset.site) : "—", asset.subSite ? ` · ${asset.subSite}` : "")), (() => {
+    const fx = window.assetLocationFix(asset);
+    return fx ? React.createElement("div", {
+      style: {
+        marginTop: 6,
+        padding: "7px 10px",
+        borderRadius: 8,
+        background: "#FFFBEB",
+        border: "1px solid #FDE68A",
+        color: "#92400E",
+        fontSize: 12.5
+      }
+    }, React.createElement("i", {
+      className: "fa-solid fa-triangle-exclamation",
+      style: {
+        marginRight: 5
+      }
+    }), "\u0E44\u0E21\u0E48\u0E15\u0E23\u0E07\u0E01\u0E31\u0E1A\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22\u0E25\u0E48\u0E32\u0E2A\u0E38\u0E14 (", window.projectShort(fx.site), fx.subSite ? ` · ${fx.subSite}` : "", ") \xB7 \u0E01\u0E14 \"\u0E2D\u0E31\u0E1B\u0E40\u0E14\u0E15\u0E15\u0E32\u0E21\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22\" \u0E17\u0E35\u0E48\u0E2B\u0E19\u0E49\u0E32\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19") : null;
+  })()), React.createElement("div", {
     style: {
       display: "grid",
       gap: 8
@@ -25824,7 +26428,15 @@ function DeliveryOrders({
     title: `ยกเลิกโดย ${d.cancelledBy || "—"} เมื่อ ${window.__DATA.fmtDate(d.cancelledAt)}${d.cancelReason ? " · " + d.cancelReason : ""}${d.stockRestored ? " · คืนของแล้ว" : " · ไม่ได้คืนของ"}`
   }, React.createElement("i", {
     className: "fa-solid fa-ban"
-  }), " \u0E22\u0E01\u0E40\u0E25\u0E34\u0E01\u0E41\u0E25\u0E49\u0E27")), React.createElement("td", {
+  }), " \u0E22\u0E01\u0E40\u0E25\u0E34\u0E01\u0E41\u0E25\u0E49\u0E27"), React.createElement(window.RecordStamp, {
+    r: {
+      createdByName: d.createdByName || d.by,
+      createdAt: d.createdAt || d.recordedAt || d.when,
+      updatedByName: d.updatedByName || d.updatedBy,
+      updatedAt: d.updatedAt
+    },
+    inline: true
+  })), React.createElement("td", {
     style: {
       minWidth: 200,
       maxWidth: 340
@@ -26757,7 +27369,7 @@ function DeliveryOrderEdit({
 window.AssetRegistry = AssetRegistry;
 window.DeliveryOrders = DeliveryOrders;
 
-/* ---- block 22 (ต้นฉบับบรรทัด 11992) ---- */
+/* ---- block 22 (ต้นฉบับบรรทัด 12275) ---- */
 const PIN_LEN = 6;
 const PIN_MAX_FAIL = 5;
 const PIN_GRACE_MS = 60 * 1000;
@@ -27231,7 +27843,7 @@ function PinSetupModal({
 window.PinLockScreen = PinLockScreen;
 window.PinSetupModal = PinSetupModal;
 
-/* ---- block 23 (ต้นฉบับบรรทัด 12328) ---- */
+/* ---- block 23 (ต้นฉบับบรรทัด 12611) ---- */
 function Permissions({
   user
 }) {
@@ -27851,7 +28463,7 @@ function Permissions({
 }
 window.Permissions = Permissions;
 
-/* ---- block 24 (ต้นฉบับบรรทัด 12681) ---- */
+/* ---- block 24 (ต้นฉบับบรรทัด 12964) ---- */
 function WorkspacePicker({
   user,
   onContinue,
@@ -31250,13 +31862,9 @@ function GeneralData({
   }), " ", (r.photos || []).length), React.createElement("span", null, React.createElement("i", {
     className: "fa-solid fa-paperclip",
     "aria-hidden": "true"
-  }), " ", (r.files || []).length), React.createElement("span", {
-    style: {
-      overflow: "hidden",
-      textOverflow: "ellipsis",
-      whiteSpace: "nowrap"
-    }
-  }, r.updatedAt ? window.__DATA.fmtDate(r.updatedAt) : ""))))))), view && !form && React.createElement(GeneralRecordView, {
+  }), " ", (r.files || []).length)), React.createElement(window.RecordStamp, {
+    r: r
+  })))))), view && !form && React.createElement(GeneralRecordView, {
     rec: view,
     canEdit: canEdit(view),
     onClose: () => setView(null),
