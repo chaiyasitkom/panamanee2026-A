@@ -1388,6 +1388,87 @@ async function api(action, payload = {}) {
       return { ...rec, ...patch, result };
     }
 
+    // ── ย้ายรายการจากทะเบียนเครื่องจักร → ทะเบียนทรัพย์สิน (เฉพาะคนที่ Admin ให้สิทธิ์) ─────────
+    // สร้างทรัพย์สินใหม่จากข้อมูลเครื่อง (เก็บประวัติการย้ายเดิม) · ใบแจ้งซ่อม/ใบส่งของที่อ้างเครื่องนี้เปลี่ยนไปอ้างทรัพย์สิน
+    // แล้วลบออกจากทะเบียนเครื่องจักร โดยเก็บสำเนาไว้ (กู้คืนได้ที่ การแจ้งเตือน → กู้คืนข้อมูล)
+    case 'convertMachineToAsset': {
+      const by = payload.by || {};
+      const actor = (window.__DATA.users || []).find(u => u && u.id === by.id) || by;
+      if (!(window.canAccessPage && window.canAccessPage(actor, 'machine-to-asset')))
+        throw new Error('ไม่มีสิทธิ์ย้ายเครื่องจักรไปทะเบียนทรัพย์สิน · ให้ผู้ดูแลระบบเปิดสิทธิ์ที่ ระบบการจัดการ → สิทธิ์การใช้งาน');
+      const id = String(payload.id || '');
+      const m = (await _db.ref('/machines/' + id).get()).val();
+      if (!m) throw new Error('ไม่พบเครื่องจักรนี้ (อาจถูกย้ายหรือลบไปแล้ว)');
+      const w = _whoNow(by), now = new Date().toISOString();
+      const arr = (v) => (Array.isArray(v) ? v : Object.values(v || {})).filter(Boolean);
+      const aRef = _assetDb.ref('/assets').push();
+      const key = aRef.key;
+      const asset = JSON.parse(JSON.stringify({
+        assetCode: m.code || '', name: m.name || '', brand: m.brand || '', model: m.model || '', serial: m.serial || '', size: m.size || '',
+        quantity: 1, unit: 'เครื่อง', price: m.price || '', ownership: m.ownership || '', holder: m.driverName || '',
+        site: m.project || '', subSite: m.subSite || '', note: m.note || '',
+        photos: window.machinePhotos ? window.machinePhotos(m) : [],
+        transferHistory: arr(m.transferHistory),
+        fromMachine: { id, code: m.code || '', convertedAt: now, convertedById: w.id, convertedByName: w.name, data: m },
+        createdById: w.id, createdByName: w.name, createdAt: now, updatedById: w.id, updatedByName: w.name, updatedAt: now,
+      }));
+      await aRef.set(asset);
+      const counts = {};
+      try {
+        // ใบแจ้งซ่อมที่อ้างรหัสเครื่องนี้ → ผูกกับทรัพย์สินแทน (รหัสในใบเดิมยังอยู่)
+        const U = {}, A = {};
+        if (m.code) {
+          const repairs = (await _db.ref('/repairs').get()).val() || {};
+          Object.entries(repairs).forEach(([k, r]) => {
+            if (!r || r.assetKey || String(r.machineCode || '') !== String(m.code)) return;
+            U['/repairs/' + k + '/source'] = 'asset';
+            U['/repairs/' + k + '/assetKey'] = key;
+            U['/repairs/' + k + '/assetCode'] = asset.assetCode;
+            U['/repairs/' + k + '/assetName'] = asset.name;
+            U['/repairs/' + k + '/assetInfo'] = { name: asset.name, brand: asset.brand, model: asset.model, size: asset.size, serial: asset.serial,
+              ownership: asset.ownership, holder: asset.holder, site: asset.site, subSite: asset.subSite };
+            counts['ใบแจ้งซ่อม'] = (counts['ใบแจ้งซ่อม'] || 0) + 1;
+          });
+        }
+        // รายการเครื่องจักรในใบส่งของ → รายการทรัพย์สิน
+        const orders = (await _assetDb.ref('/deliveryOrders').get()).val() || {};
+        Object.entries(orders).forEach(([k, d]) => {
+          let h = false;
+          (Array.isArray(d && d.items) ? d.items.map((x, i) => [i, x]) : Object.entries((d && d.items) || {})).forEach(([i, it]) => {
+            if (!it || it.kind !== 'machine' || String(it.machineId) !== id) return;
+            A['/deliveryOrders/' + k + '/items/' + i + '/kind'] = null;
+            A['/deliveryOrders/' + k + '/items/' + i + '/machineId'] = null;
+            A['/deliveryOrders/' + k + '/items/' + i + '/key'] = key;
+            A['/deliveryOrders/' + k + '/items/' + i + '/unit'] = it.unit || 'เครื่อง';
+            h = true;
+          });
+          if (h) counts['ใบส่งของ (DO)'] = (counts['ใบส่งของ (DO)'] || 0) + 1;
+        });
+        await _applyUpdates(_db, U);
+        await _applyUpdates(_assetDb, A);
+        await _execDeleteWithBackup('deleteMachine', { id }, {
+          via: 'convert', entityLabel: 'เครื่องจักร (ย้ายไปทะเบียนทรัพย์สิน)', targetKey: id,
+          targetName: [m.code, m.name].filter(Boolean).join(' '), project: m.project || '', byId: w.id, byName: w.name,
+        });
+        await _logDelete({ action: 'deleteMachine', via: 'convert', entityLabel: 'เครื่องจักร (ย้ายไปทะเบียนทรัพย์สิน)', targetKey: id,
+          targetName: [m.code, m.name].filter(Boolean).join(' '), byId: w.id, byName: w.name, byRole: String(by.role || ''), assetKey: key });
+      } catch (err) {
+        try { await aRef.set(null); } catch (e2) {}          // ทำไม่ครบ → ลบทรัพย์สินที่เพิ่งสร้าง ไม่ให้มีของซ้ำ
+        throw err;
+      }
+      // แคชในหน้าเว็บ
+      if (window.__DATA) {
+        window.__DATA.machines = (window.__DATA.machines || []).filter(x => x.id !== id);
+        (window.__DATA.repairs || []).forEach(r => {
+          if (r && !r.assetKey && m.code && String(r.machineCode || '') === String(m.code)) {
+            Object.assign(r, { source: 'asset', assetKey: key, assetCode: asset.assetCode, assetName: asset.name,
+              assetInfo: { name: asset.name, brand: asset.brand, model: asset.model, size: asset.size, serial: asset.serial, ownership: asset.ownership, holder: asset.holder, site: asset.site, subSite: asset.subSite } });
+          }
+        });
+      }
+      return { key, asset: { key, ...asset }, total: Object.values(counts).reduce((a, b) => a + b, 0), counts };
+    }
+
     // ── รวมชื่อโครงการที่ไม่มีอยู่แล้ว (เช่น เปลี่ยนชื่อก่อนมีระบบอัปเดตตาม) เข้ากับโครงการที่มีอยู่ ──
     case 'mergeProjectName': {
       const by = payload.by || {};
@@ -2558,7 +2639,7 @@ const ACT_LABELS = {
   deleteProject:"ลบโครงการ", deleteUser:"ลบผู้ใช้งาน", deleteCategory:"ลบหมวดหมู่", deleteMachine:"ลบเครื่องจักร", deleteRepair:"ลบใบแจ้งซ่อม",
   deleteWithdrawal:"ลบใบขอเบิก", deleteAssetRegistry:"ลบทรัพย์สิน", deleteDeliveryOrder:"ลบใบส่งของ", deleteStockItem:"ลบรายการสต๊อก", deleteTransferEntry:"ลบประวัติการย้าย",
   saveGeneralRecord:"บันทึกข้อมูลทั่วไป", uploadGeneralFile:"อัปโหลดรูป/ไฟล์ข้อมูลทั่วไป", deleteGeneralRecord:"ลบข้อมูลทั่วไป",
-  requestDelete:"ส่งคำขออนุมัติลบ", restoreDeleted:"กู้คืนข้อมูลที่ถูกลบ", syncAssetLocations:"อัปเดตตำแหน่งทรัพย์สินตามประวัติการย้าย", mergeProjectName:"รวมชื่อโครงการเก่าเข้าโครงการที่มีอยู่", requestChange:"ส่งคำขออนุมัติแก้ไข", approveDelete:"อนุมัติคำขอ", rejectDelete:"ไม่อนุมัติคำขอ",
+  requestDelete:"ส่งคำขออนุมัติลบ", restoreDeleted:"กู้คืนข้อมูลที่ถูกลบ", syncAssetLocations:"อัปเดตตำแหน่งทรัพย์สินตามประวัติการย้าย", mergeProjectName:"รวมชื่อโครงการเก่าเข้าโครงการที่มีอยู่", convertMachineToAsset:"ย้ายเครื่องจักรไปทะเบียนทรัพย์สิน", requestChange:"ส่งคำขออนุมัติแก้ไข", approveDelete:"อนุมัติคำขอ", rejectDelete:"ไม่อนุมัติคำขอ",
 };
 const ACT_SKIP = /^(load|get|list|bootstrap|login|logUnlock|verifyPassword|logActivity)/;
 const ACT_KIND = (a) => /^delete/.test(a) ? "delete" : /^(approve|reject)/.test(a) ? "approve" : /^request/.test(a) ? "request" : /^(create|createRepair)/.test(a) ? "create" : "update";
@@ -2738,6 +2819,9 @@ window.APP_FEATURES = [
   { key:"asset-registry",   sys:"assets",  group:"Asset",          label:"ทะเบียนทรัพย์สิน",       icon:"fa-boxes-stacked",     roles:["Admin","Director","Officer","Engineer","Technician","Reporter"] },
   { key:"asset-do",         sys:"assets",  group:"Asset",          label:"ใบส่งของ (DO)",          icon:"fa-file-export",       roles:["Admin","Director","Officer","Engineer","Technician","Reporter"] },
   { key:"doc-pj2",          sys:"assets",  group:"Asset",          label:"ปจ2-เอกสารรับรอง",       icon:"fa-certificate",       roles:["Admin","Director","Officer","Engineer","Technician","Safety Officer","Reporter"] },
+  // สิทธิ์พิเศษ (ไม่ใช่เมนู): ย้ายรายการจากทะเบียนเครื่องจักรไปทะเบียนทรัพย์สิน — ค่าเริ่มต้น Admin เท่านั้น
+  // Admin ระบุบุคคลที่ทำได้ที่ ระบบการจัดการ → สิทธิ์การใช้งาน → ยกเว้นรายบุคคล
+  { key:"machine-to-asset", sys:"assets",  group:"Asset",          label:"ย้ายเครื่องจักรไปทะเบียนทรัพย์สิน (สิทธิ์พิเศษ)", icon:"fa-boxes-packing", roles:["Admin"], addedLater:true },
   { key:"transfer-history", sys:"assets",  group:"Asset",          label:"ประวัติการย้ายเครื่องจักร", icon:"fa-clock-rotate-left", roles:["Admin","Director","Officer","Engineer","Technician","Safety Officer","Reporter"] },
   // ── Consume ──
   { key:"withdrawals",      sys:"consume", group:"Consume",        label:"รายการเบิกของ",          icon:"fa-file-invoice",      roles:["Admin"] },
@@ -4216,7 +4300,7 @@ function DeleteApprovals({user}){
     {key:"all",      label:"ทั้งหมด",     n:mine.length},
     ...(isAdmin ? [{key:"restore", label:"กู้คืนข้อมูล", n:(backups||[]).filter(b=>!b.restored).length}] : []),
   ];
-  const VIA = { admin:"Admin ลบเอง", approved:"อนุมัติคำขอลบ" };
+  const VIA = { admin:"Admin ลบเอง", approved:"อนุมัติคำขอลบ", convert:"ย้ายไปทะเบียนทรัพย์สิน" };
   const bkRows = (backups||[]).filter(b => !kw || [b.entityLabel,b.targetName,b.targetKey,b.byName,b.requesterName,b.reason,b.project].some(v=>String(v||"").toLowerCase().includes(kw)));
 
   return (
@@ -10719,6 +10803,36 @@ async function exportAssetsExcel(list){
 
 function AssetRegistry({user}){
   const canEdit = ["Admin","Officer","Engineer"].includes(window.effectiveRole(user));
+  // ย้ายเครื่องจักร → ทะเบียนทรัพย์สิน: เฉพาะคนที่ Admin ให้สิทธิ์ (ระบบการจัดการ → สิทธิ์การใช้งาน)
+  const canConvert = window.canAccessPage(user, "machine-to-asset");
+  const convertMachine = async (r)=>{
+    const id = String(r.key||"").replace(/^MC:/,"");
+    const m = (window.__DATA.machines||[]).find(x=>String(x.id)===id);
+    if(!m){ Swal.fire({icon:"error",title:"ไม่พบเครื่องจักรนี้"}); return; }
+    const esc = (v)=>String(v==null?"":v).replace(/&/g,"&amp;").replace(/</g,"&lt;");
+    const nRep = (window.__DATA.repairs||[]).filter(x=>!x.assetKey && m.code && x.machineCode===m.code).length;
+    const c = await Swal.fire({
+      title:"ย้ายไปทะเบียนทรัพย์สิน?", icon:"question", width:560,
+      html:`<div style="text-align:left;font-size:14px"><b>${esc(m.code||"")}</b> ${esc(m.name||"")}
+        <div style="color:#64748B;font-size:13px;margin-top:4px">${esc(window.projectShort(m.project||"")||"-")}${m.subSite?` · ${esc(m.subSite)}`:""}</div>
+        <ul style="font-size:13px;margin:10px 0 0 18px;padding:0;line-height:1.7">
+          <li>สร้างรายการใหม่ในทะเบียนทรัพย์สิน (1 เครื่อง) พร้อมประวัติการย้ายเดิม</li>
+          <li>ลบออกจากทะเบียนเครื่องจักร (ข้อมูล PM/ชั่วโมงทำงานจะไม่ใช้ต่อ) · กู้คืนได้ที่ การแจ้งเตือน → กู้คืนข้อมูล</li>
+          ${nRep?`<li>ใบแจ้งซ่อม ${nRep} ใบที่อ้างเครื่องนี้ จะเปลี่ยนไปอ้างทรัพย์สินแทน</li>`:""}
+          <li>รายการในใบส่งของที่อ้างเครื่องนี้ จะเปลี่ยนเป็นรายการทรัพย์สิน</li>
+        </ul></div>`,
+      showCancelButton:true, confirmButtonText:"ย้ายไปทะเบียนทรัพย์สิน", cancelButtonText:"ยกเลิก", confirmButtonColor:"#1E40AF",
+    });
+    if(!c.isConfirmed) return;
+    Swal.fire({title:"กำลังย้าย...",allowOutsideClick:false,didOpen:()=>Swal.showLoading()});
+    try{
+      const res = await window.api("convertMachineToAsset",{ id, by:{id:user.id,name:user.name,role:user.role} });
+      if(!(window.__ASSETSYNC && window.__ASSETSYNC.live)){ window.__DATA.assetRegistry = null; setRows(null); }
+      else setRows(r=>r ? [...r] : r);
+      const sum = window.cascadeSummary(res);
+      Swal.fire({icon:"success",title:"ย้ายไปทะเบียนทรัพย์สินแล้ว",html:`${esc(m.code||"")} ${esc(m.name||"")}${sum?`<br/><span style="font-size:13px;color:#64748B">อัปเดตข้อมูลที่ลิงก์อยู่: ${esc(sum)}</span>`:""}`});
+    }catch(err){ Swal.fire({icon:"error",title:"ย้ายไม่สำเร็จ",text:err.message}); }
+  };
   const [rows,setRows] = React.useState(()=>window.__DATA.assetRegistry || null);
   const [err,setErr] = React.useState("");
   const [q,setQ] = React.useState("");
@@ -10875,7 +10989,7 @@ function AssetRegistry({user}){
   },[filtered,groupBy]);
 
   const toggleGroup = (k)=>setCollapsed(prev=>({...prev,[k]:!prev[k]}));
-  const colCount = canEdit?10:9;
+  const colCount = (canEdit||canConvert)?10:9;
 
   const renderRow = (r)=>(
     <tr key={r.key}>
@@ -10929,13 +11043,14 @@ function AssetRegistry({user}){
           </button>
         )}
       </td>
-      {canEdit && <td><div className="row-actions">
+      {(canEdit||canConvert) && <td><div className="row-actions">
         {r.__src==="machine" ? (
-          <><button className="ia" title="ย้ายโครงการ (ออกใบส่งของ)" style={{color:"#7C3AED"}}
+          <>{canEdit && <button className="ia" title="ย้ายโครงการ (ออกใบส่งของ)" style={{color:"#7C3AED"}}
             onClick={()=>setMoveOpen({preset:{fromProject:r.site||"", fromSubSite:"", pick:{[r.key]:1}}})}>
-            <i className="fa-solid fa-right-left"></i></button>
-          <button className="ia" title="ดูข้อมูลเครื่องจักร" onClick={()=>setMachineView(r.machineCode)} style={{color:"#6D28D9"}}><i className="fa-solid fa-eye"></i></button></>
-        ) : (<>
+            <i className="fa-solid fa-right-left"></i></button>}
+          <button className="ia" title="ดูข้อมูลเครื่องจักร" onClick={()=>setMachineView(r.machineCode)} style={{color:"#6D28D9"}}><i className="fa-solid fa-eye"></i></button>
+          {canConvert && <button className="ia" title="ย้ายไปทะเบียนทรัพย์สิน (ลบออกจากทะเบียนเครื่องจักร)" onClick={()=>convertMachine(r)} style={{color:"#047857"}}><i className="fa-solid fa-boxes-packing"></i></button>}</>
+        ) : canEdit && (<>
           <button className="ia" title="ย้ายโครงการ (ออกใบส่งของ)" style={{color:"#7C3AED"}}
             onClick={()=>setMoveOpen({preset:{fromProject:r.site||"", fromSubSite:"", pick: (Number(r.quantity)||0)>0 ? {[r.key]:Number(r.quantity)||0} : {}}})}>
             <i className="fa-solid fa-right-left"></i></button>
@@ -11132,7 +11247,7 @@ function AssetRegistry({user}){
             <th className="hide-on-mobile">ยี่ห้อ / รุ่น</th><th className="hide-on-mobile">ขนาด</th>
             <th>จำนวน</th><th className="hide-on-mobile" style={{textAlign:"right"}}>ราคา/หน่วย</th><th className="hide-on-mobile">กรรมสิทธิ์</th>
             <th className="hide-on-mobile">ผู้ถือครอง</th><th>สถานที่ (โครงการ)</th>
-            {canEdit && <th>จัดการ</th>}
+            {(canEdit||canConvert) && <th>จัดการ</th>}
           </tr></thead>
           <tbody>
             {!groups && filtered.map(r=>renderRow(r))}
@@ -13118,9 +13233,10 @@ function SpareParts({user}){
     const map = {};
     filtered.forEach(r=>{
       const k = r.machineCode || "__none__";
-      if(!map[k]) map[k] = { key:k, code:r.machineCode, name:r.machineName, projects:new Set(), repairs:new Set(), count:0, qty:0, total:0, parts:{} };
+      if(!map[k]) map[k] = { key:k, code:r.machineCode, name:r.machineName, projects:new Set(), repairs:new Set(), count:0, qty:0, total:0, parts:{}, lines:[] };
       const g = map[k];
       g.count += 1; g.qty += r.qty; g.total += r.total;
+      g.lines.push(r);
       if(r.project) g.projects.add(r.project);
       g.repairs.add(r.running);
       const pk = r.name.toLowerCase();
@@ -13132,6 +13248,8 @@ function SpareParts({user}){
     });
     return Object.values(map).map(g=>({
       ...g, projects:[...g.projects], repairs:[...g.repairs],
+      lines:g.lines.slice().sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt)),   // ใช้ล่าสุดขึ้นก่อน
+      machine:(window.__DATA.machines||[]).find(x=>g.code && x.code===g.code) || null,
       parts:Object.values(g.parts).map(x=>({...x,suppliers:[...x.suppliers],runnings:[...x.runnings]})).sort((a,b)=>b.total-a.total),
     })).sort((a,b)=>(a.key==="__none__")-(b.key==="__none__") || b.total-a.total);
   },[filtered]);
@@ -13319,55 +13437,78 @@ function SpareParts({user}){
             })}
           </div>
         ) : view==="machine" ? (
-          <table className="data">
-            <thead><tr><th style={{width:28}}></th><th>เครื่องจักร</th><th className="hide-on-mobile">โครงการ</th><th>ใบแจ้งซ่อม</th><th className="hide-on-mobile">รายการอะไหล่</th><th>จำนวนชิ้น</th><th style={{textAlign:"right"}}>มูลค่าอะไหล่รวม</th></tr></thead>
-            <tbody>
-              {byMachine.map(g=>{
-                const open = !!openMc[g.key];
-                const share = totalCost>0 ? g.total/totalCost*100 : 0;
-                return (<React.Fragment key={g.key}>
-                  <tr style={{cursor:"pointer"}} onClick={()=>setOpenMc(p=>({...p,[g.key]:!p[g.key]}))}>
-                    <td style={{color:"var(--muted)"}}><i className={`fa-solid fa-chevron-${open?"down":"right"}`}></i></td>
-                    <td>{g.code ? <><span className="ticket-id">{g.code}</span>{g.name?<div style={{fontSize:12,color:"var(--muted)",marginTop:2}}>{g.name}</div>:null}</> : <span style={{color:"var(--muted)"}}>— ไม่ระบุเครื่องจักร —</span>}</td>
-                    <td className="hide-on-mobile" style={{fontSize:13}}>{g.projects.length ? g.projects.map(x=>window.projectShort?window.projectShort(x):x).join(", ") : "—"}</td>
-                    <td>{g.repairs.length.toLocaleString("th-TH")} ใบ</td>
-                    <td className="hide-on-mobile">{g.parts.length.toLocaleString("th-TH")} ชนิด · {g.count.toLocaleString("th-TH")} รายการ</td>
-                    <td style={{whiteSpace:"nowrap"}}>{g.qty.toLocaleString("th-TH")}</td>
-                    <td style={{whiteSpace:"nowrap",textAlign:"right"}}>
-                      <div style={{fontWeight:600,color:"var(--primary)"}}>฿{fmt(g.total)}</div>
-                      <div style={{fontSize:11,color:"var(--muted)"}}>{share.toFixed(1)}% ของทั้งหมด</div>
-                    </td>
-                  </tr>
-                  {open && (<tr><td></td><td colSpan="6" style={{background:"#FAFBFC",padding:"8px 12px 12px"}}>
-                    <table style={{width:"100%",borderCollapse:"collapse",fontSize:12.5}}>
-                      <thead><tr style={{color:"var(--muted)"}}>
-                        <th style={{textAlign:"left",padding:"6px 8px",fontWeight:500}}>อะไหล่ / รายการ</th>
-                        <th style={{textAlign:"center",padding:"6px 8px",fontWeight:500}}>ใช้ (ครั้ง)</th>
-                        <th style={{textAlign:"center",padding:"6px 8px",fontWeight:500}}>จำนวนรวม</th>
-                        <th style={{textAlign:"right",padding:"6px 8px",fontWeight:500}}>มูลค่ารวม</th>
-                        <th className="hide-on-mobile" style={{textAlign:"left",padding:"6px 8px",fontWeight:500}}>แหล่งซื้อ</th>
-                        <th className="hide-on-mobile" style={{textAlign:"left",padding:"6px 8px",fontWeight:500}}>ใบแจ้งซ่อม</th>
+          // ── การ์ดแยกแต่ละคัน: อะไหล่ทุกรายการที่ใช้กับเครื่องนั้น ──
+          byMachine.length===0 ? (
+            <div className="empty"><i className="fa-solid fa-industry"></i><div className="t">ยังไม่มีอะไหล่ที่บันทึกไว้</div></div>
+          ) : (
+          <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,560px),1fr))",gap:12,padding:16,alignItems:"start"}}>
+            {byMachine.map(g=>{
+              const closed = !!openMc[g.key];             // ค่าเริ่มต้นกางทุกการ์ด · กดหัวการ์ดเพื่อย่อ
+              const share = totalCost>0 ? g.total/totalCost*100 : 0;
+              const m = g.machine;
+              const sub = m ? [[m.brand,m.model].filter(Boolean).join(" "), m.serial?`S/N ${m.serial}`:""].filter(Boolean).join(" · ") : "";
+              const th = {padding:"7px 10px",textAlign:"left",color:"var(--muted)",fontWeight:500,fontSize:12,borderBottom:"1px solid var(--line-soft)",whiteSpace:"nowrap"};
+              const td = {padding:"8px 10px",verticalAlign:"top",fontSize:13};
+              return (
+                <div key={g.key} style={{border:"1px solid var(--line)",borderRadius:12,overflow:"hidden",background:"#fff"}}>
+                  <div onClick={()=>setOpenMc(p=>({...p,[g.key]:!p[g.key]}))}
+                    style={{display:"flex",alignItems:"center",gap:12,flexWrap:"wrap",padding:"12px 14px",cursor:"pointer",background:closed?"#fff":"#FAFBFC",borderBottom:closed?"none":"1px solid var(--line)"}}>
+                    <i className={`fa-solid fa-chevron-${closed?"right":"down"}`} style={{color:"var(--muted)",fontSize:12,width:12}}></i>
+                    <span style={{width:36,height:36,borderRadius:9,display:"grid",placeItems:"center",flexShrink:0,background:g.code?"var(--accent-soft)":"#F1F5F9",color:g.code?"var(--primary)":"#64748B"}}>
+                      <i className={`fa-solid ${g.code?"fa-truck-front":"fa-circle-question"}`}></i>
+                    </span>
+                    <div style={{flex:"1 1 200px",minWidth:0}}>
+                      <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+                        {g.code ? <span className="mono" style={{fontWeight:600,color:"var(--primary)"}}>{g.code}</span> : <span style={{fontWeight:600}}>ไม่ระบุเครื่องจักร</span>}
+                        {g.name && <span style={{fontWeight:600}}>{g.name}</span>}
+                      </div>
+                      <div style={{fontSize:12,color:"var(--muted)",marginTop:2,display:"flex",gap:10,flexWrap:"wrap"}}>
+                        {sub && <span>{sub}</span>}
+                        {(m ? m.project : g.projects[0]) && <span><i className="fa-solid fa-diagram-project" style={{marginRight:4}}></i>{window.projectShort((m && m.project) || g.projects[0])}{m && m.subSite ? ` · ${m.subSite}` : ""}</span>}
+                      </div>
+                    </div>
+                    <div style={{display:"flex",gap:6,flexWrap:"wrap",alignItems:"center"}}>
+                      <span style={{fontSize:12,padding:"3px 10px",borderRadius:999,background:"#F1F5F9",color:"#334155"}}>{g.repairs.length.toLocaleString("th-TH")} ใบแจ้งซ่อม</span>
+                      <span style={{fontSize:12,padding:"3px 10px",borderRadius:999,background:"#F1F5F9",color:"#334155"}}>{g.count.toLocaleString("th-TH")} รายการ · {g.qty.toLocaleString("th-TH")} ชิ้น</span>
+                      <span style={{fontSize:12.5,fontWeight:700,padding:"3px 11px",borderRadius:999,background:"var(--accent-soft)",color:"var(--primary)"}} title={`${share.toFixed(1)}% ของมูลค่าอะไหล่ทั้งหมด`}>฿{fmt(g.total)}</span>
+                    </div>
+                  </div>
+                  {!closed && <div className="table-scroll" style={{overflowX:"auto",WebkitOverflowScrolling:"touch"}}>
+                    <table style={{width:"100%",minWidth:520,borderCollapse:"collapse",tableLayout:"fixed"}}>
+                      <colgroup><col/><col style={{width:52}}/><col style={{width:92}}/><col style={{width:96}}/><col style={{width:"22%"}}/><col style={{width:132}}/></colgroup>
+                      <thead><tr>
+                        <th style={th}>อะไหล่ / รายการ</th><th style={{...th,textAlign:"center"}}>จำนวน</th><th style={{...th,textAlign:"right"}}>ราคา/หน่วย</th>
+                        <th style={{...th,textAlign:"right"}}>รวม</th><th style={th}>แหล่งซื้อ</th><th style={th}>ใบแจ้งซ่อม / วันที่</th>
                       </tr></thead>
-                      <tbody>{g.parts.map((pp,k)=>(
-                        <tr key={k} style={{borderTop:"1px solid var(--line-soft)"}}>
-                          <td style={{padding:"6px 8px",fontWeight:500}}>{pp.name}</td>
-                          <td style={{padding:"6px 8px",textAlign:"center"}}>{pp.count}</td>
-                          <td style={{padding:"6px 8px",textAlign:"center"}}>{pp.qty.toLocaleString("th-TH")}</td>
-                          <td style={{padding:"6px 8px",textAlign:"right",whiteSpace:"nowrap",fontFamily:"JetBrains Mono,monospace",color:"var(--primary)"}}>฿{fmt(pp.total)}</td>
-                          <td className="hide-on-mobile" style={{padding:"6px 8px",color:"var(--muted)"}}>{pp.suppliers.join(", ")||"—"}</td>
-                          <td className="hide-on-mobile" style={{padding:"6px 8px"}}>{pp.runnings.map(rn=>{
-                            const rep = filtered.find(x=>x.running===rn);
-                            return <span key={rn} className="ticket-id" style={{cursor:"pointer",textDecoration:"underline",marginRight:4,display:"inline-block",marginBottom:2}} onClick={e=>{e.stopPropagation(); rep&&setDetail(rep.repair);}}>{rn}</span>;
-                          })}</td>
-                        </tr>
-                      ))}</tbody>
+                      <tbody>
+                        {g.lines.map(r=>(
+                          <tr key={r.key} style={{borderTop:"1px solid var(--line-soft)"}}>
+                            <td style={{...td,fontWeight:500,overflowWrap:"anywhere"}}>{r.name}
+                              {r.photos && r.photos.length>0 && <div style={{display:"flex",gap:4,marginTop:4}}>{r.photos.slice(0,2).map((u,i)=><PhotoThumb key={i} url={u} size={32}/>)}</div>}
+                            </td>
+                            <td style={{...td,textAlign:"center"}}>{r.qty.toLocaleString("th-TH")}</td>
+                            <td style={{...td,textAlign:"right",whiteSpace:"nowrap",color:"var(--muted)"}}>฿{fmt(r.unitPrice)}</td>
+                            <td style={{...td,textAlign:"right",whiteSpace:"nowrap",fontWeight:600,color:"var(--primary)"}}>฿{fmt(r.total)}</td>
+                            <td style={{...td,fontSize:12.5,color:r.supplier?"var(--text)":"var(--muted)",overflowWrap:"anywhere"}}>{r.supplier||"—"}</td>
+                            <td style={td}>
+                              <span className="ticket-id" style={{cursor:"pointer",textDecoration:"underline",fontSize:11.5,whiteSpace:"nowrap"}} onClick={()=>setDetail(r.repair)}>{r.running}</span>
+                              <div style={{fontSize:11.5,color:"var(--muted)",marginTop:3}}>{window.fmtDateTH ? window.fmtDateTH(r.createdAt) : window.__DATA.fmtDate(r.createdAt)}</div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot><tr style={{borderTop:"2px solid var(--line)",background:"#FAFBFC"}}>
+                        <td style={{...td,fontWeight:600}} colSpan={3}>รวมคันนี้ · {g.parts.length.toLocaleString("th-TH")} ชนิดอะไหล่</td>
+                        <td style={{...td,textAlign:"right",fontWeight:700,color:"var(--primary)",whiteSpace:"nowrap"}}>฿{fmt(g.total)}</td>
+                        <td style={{...td,color:"var(--muted)",fontSize:12}} colSpan={2}>{share.toFixed(1)}% ของมูลค่าอะไหล่ทั้งหมด</td>
+                      </tr></tfoot>
                     </table>
-                  </td></tr>)}
-                </React.Fragment>);
-              })}
-              {byMachine.length===0 && (<tr><td colSpan="7"><div className="empty"><i className="fa-solid fa-industry"></i><div className="t">ยังไม่มีอะไหล่ที่บันทึกไว้</div></div></td></tr>)}
-            </tbody>
-          </table>
+                  </div>}
+                </div>
+              );
+            })}
+          </div>
+          )
         ) : (
           <table className="data">
             <thead><tr><th>อะไหล่ / รายการ</th><th className="hide-on-mobile">รูป</th><th>ใช้ (ครั้ง)</th><th>จำนวนรวม</th><th>มูลค่ารวม</th><th className="hide-on-mobile">แหล่งซื้อ</th></tr></thead>
@@ -13535,7 +13676,10 @@ function RepairBacklog({user}){
 @page{size:A4 landscape;margin:8mm}
 *{box-sizing:border-box}
 body{font-family:'Sarabun','Kanit',sans-serif;font-size:11.5px;color:#000;margin:0}
-.top{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:1.5px solid #000;padding-bottom:4px;margin-bottom:6px}
+/* หัวกระดาษอยู่ใน <thead> ของตารางครอบ → เบราว์เซอร์พิมพ์ซ้ำทุกหน้า */
+table.page{width:100%;border-collapse:collapse;table-layout:auto}
+table.page>thead>tr>td,table.page>tbody>tr>td{border:none;padding:0}
+.top{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:1.5px solid #000;padding-bottom:3px;margin-bottom:6px}
 .top h1{font-size:17px;margin:0}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:5mm 6mm;align-items:start}
 .card{break-inside:avoid;page-break-inside:avoid;border:1px solid #000}
@@ -13549,8 +13693,7 @@ td.c,th.c{text-align:center}td.r,th.r{text-align:right;white-space:nowrap}
 tr.blank td{height:7.5mm}
 .fin{text-decoration:line-through;color:#777}
 </style></head><body>
-<div class="top"><h1>สรุปรายการซ่อมค้างแต่ละคัน</h1><div class="sm">${esc(filt)} · ${shown.filter(g=>!g.none).length} คัน · ${totalTickets} ใบ · พิมพ์ ${esc(window.__DATA.fmtDateTime(new Date()))}</div></div>
-<div class="grid">${cards}</div></body></html>`;
+<table class="page"><thead><tr><td><div class="top"><h1>สรุปรายการซ่อมค้างแต่ละคัน</h1><div class="sm">${esc(filt)} · ${shown.filter(g=>!g.none).length} คัน · ${totalTickets} ใบ · พิมพ์ ${esc(window.fmtStamp ? window.fmtStamp(new Date()) : window.__DATA.fmtDateTime(new Date()))}</div></div></td></tr></thead><tbody><tr><td><div class="grid">${cards}</div></td></tr></tbody></table></body></html>`;
     w.document.open(); w.document.write(html); w.document.close(); w.focus();
     w.onload = ()=>{ try{ w.print(); }catch(e){} };
     setTimeout(()=>{ try{ w.print(); }catch(e){} }, 800);

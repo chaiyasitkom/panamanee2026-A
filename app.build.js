@@ -1030,6 +1030,155 @@ async function api(action, payload = {}) {
           result
         };
       }
+    case 'convertMachineToAsset':
+      {
+        const by = payload.by || {};
+        const actor = (window.__DATA.users || []).find(u => u && u.id === by.id) || by;
+        if (!(window.canAccessPage && window.canAccessPage(actor, 'machine-to-asset'))) throw new Error('ไม่มีสิทธิ์ย้ายเครื่องจักรไปทะเบียนทรัพย์สิน · ให้ผู้ดูแลระบบเปิดสิทธิ์ที่ ระบบการจัดการ → สิทธิ์การใช้งาน');
+        const id = String(payload.id || '');
+        const m = (await _db.ref('/machines/' + id).get()).val();
+        if (!m) throw new Error('ไม่พบเครื่องจักรนี้ (อาจถูกย้ายหรือลบไปแล้ว)');
+        const w = _whoNow(by),
+          now = new Date().toISOString();
+        const arr = v => (Array.isArray(v) ? v : Object.values(v || {})).filter(Boolean);
+        const aRef = _assetDb.ref('/assets').push();
+        const key = aRef.key;
+        const asset = JSON.parse(JSON.stringify({
+          assetCode: m.code || '',
+          name: m.name || '',
+          brand: m.brand || '',
+          model: m.model || '',
+          serial: m.serial || '',
+          size: m.size || '',
+          quantity: 1,
+          unit: 'เครื่อง',
+          price: m.price || '',
+          ownership: m.ownership || '',
+          holder: m.driverName || '',
+          site: m.project || '',
+          subSite: m.subSite || '',
+          note: m.note || '',
+          photos: window.machinePhotos ? window.machinePhotos(m) : [],
+          transferHistory: arr(m.transferHistory),
+          fromMachine: {
+            id,
+            code: m.code || '',
+            convertedAt: now,
+            convertedById: w.id,
+            convertedByName: w.name,
+            data: m
+          },
+          createdById: w.id,
+          createdByName: w.name,
+          createdAt: now,
+          updatedById: w.id,
+          updatedByName: w.name,
+          updatedAt: now
+        }));
+        await aRef.set(asset);
+        const counts = {};
+        try {
+          const U = {},
+            A = {};
+          if (m.code) {
+            const repairs = (await _db.ref('/repairs').get()).val() || {};
+            Object.entries(repairs).forEach(([k, r]) => {
+              if (!r || r.assetKey || String(r.machineCode || '') !== String(m.code)) return;
+              U['/repairs/' + k + '/source'] = 'asset';
+              U['/repairs/' + k + '/assetKey'] = key;
+              U['/repairs/' + k + '/assetCode'] = asset.assetCode;
+              U['/repairs/' + k + '/assetName'] = asset.name;
+              U['/repairs/' + k + '/assetInfo'] = {
+                name: asset.name,
+                brand: asset.brand,
+                model: asset.model,
+                size: asset.size,
+                serial: asset.serial,
+                ownership: asset.ownership,
+                holder: asset.holder,
+                site: asset.site,
+                subSite: asset.subSite
+              };
+              counts['ใบแจ้งซ่อม'] = (counts['ใบแจ้งซ่อม'] || 0) + 1;
+            });
+          }
+          const orders = (await _assetDb.ref('/deliveryOrders').get()).val() || {};
+          Object.entries(orders).forEach(([k, d]) => {
+            let h = false;
+            (Array.isArray(d && d.items) ? d.items.map((x, i) => [i, x]) : Object.entries(d && d.items || {})).forEach(([i, it]) => {
+              if (!it || it.kind !== 'machine' || String(it.machineId) !== id) return;
+              A['/deliveryOrders/' + k + '/items/' + i + '/kind'] = null;
+              A['/deliveryOrders/' + k + '/items/' + i + '/machineId'] = null;
+              A['/deliveryOrders/' + k + '/items/' + i + '/key'] = key;
+              A['/deliveryOrders/' + k + '/items/' + i + '/unit'] = it.unit || 'เครื่อง';
+              h = true;
+            });
+            if (h) counts['ใบส่งของ (DO)'] = (counts['ใบส่งของ (DO)'] || 0) + 1;
+          });
+          await _applyUpdates(_db, U);
+          await _applyUpdates(_assetDb, A);
+          await _execDeleteWithBackup('deleteMachine', {
+            id
+          }, {
+            via: 'convert',
+            entityLabel: 'เครื่องจักร (ย้ายไปทะเบียนทรัพย์สิน)',
+            targetKey: id,
+            targetName: [m.code, m.name].filter(Boolean).join(' '),
+            project: m.project || '',
+            byId: w.id,
+            byName: w.name
+          });
+          await _logDelete({
+            action: 'deleteMachine',
+            via: 'convert',
+            entityLabel: 'เครื่องจักร (ย้ายไปทะเบียนทรัพย์สิน)',
+            targetKey: id,
+            targetName: [m.code, m.name].filter(Boolean).join(' '),
+            byId: w.id,
+            byName: w.name,
+            byRole: String(by.role || ''),
+            assetKey: key
+          });
+        } catch (err) {
+          try {
+            await aRef.set(null);
+          } catch (e2) {}
+          throw err;
+        }
+        if (window.__DATA) {
+          window.__DATA.machines = (window.__DATA.machines || []).filter(x => x.id !== id);
+          (window.__DATA.repairs || []).forEach(r => {
+            if (r && !r.assetKey && m.code && String(r.machineCode || '') === String(m.code)) {
+              Object.assign(r, {
+                source: 'asset',
+                assetKey: key,
+                assetCode: asset.assetCode,
+                assetName: asset.name,
+                assetInfo: {
+                  name: asset.name,
+                  brand: asset.brand,
+                  model: asset.model,
+                  size: asset.size,
+                  serial: asset.serial,
+                  ownership: asset.ownership,
+                  holder: asset.holder,
+                  site: asset.site,
+                  subSite: asset.subSite
+                }
+              });
+            }
+          });
+        }
+        return {
+          key,
+          asset: {
+            key,
+            ...asset
+          },
+          total: Object.values(counts).reduce((a, b) => a + b, 0),
+          counts
+        };
+      }
     case 'mergeProjectName':
       {
         const by = payload.by || {};
@@ -3036,6 +3185,7 @@ const ACT_LABELS = {
   restoreDeleted: "กู้คืนข้อมูลที่ถูกลบ",
   syncAssetLocations: "อัปเดตตำแหน่งทรัพย์สินตามประวัติการย้าย",
   mergeProjectName: "รวมชื่อโครงการเก่าเข้าโครงการที่มีอยู่",
+  convertMachineToAsset: "ย้ายเครื่องจักรไปทะเบียนทรัพย์สิน",
   requestChange: "ส่งคำขออนุมัติแก้ไข",
   approveDelete: "อนุมัติคำขอ",
   rejectDelete: "ไม่อนุมัติคำขอ"
@@ -3133,7 +3283,7 @@ window.api = async function (action, payload = {}) {
   return res;
 };
 
-/* ---- block 2 (ต้นฉบับบรรทัด 2625) ---- */
+/* ---- block 2 (ต้นฉบับบรรทัด 2706) ---- */
 const STATUSES = [{
   key: "new",
   label: "ใหม่",
@@ -3384,6 +3534,14 @@ window.APP_FEATURES = [{
   label: "ปจ2-เอกสารรับรอง",
   icon: "fa-certificate",
   roles: ["Admin", "Director", "Officer", "Engineer", "Technician", "Safety Officer", "Reporter"]
+}, {
+  key: "machine-to-asset",
+  sys: "assets",
+  group: "Asset",
+  label: "ย้ายเครื่องจักรไปทะเบียนทรัพย์สิน (สิทธิ์พิเศษ)",
+  icon: "fa-boxes-packing",
+  roles: ["Admin"],
+  addedLater: true
 }, {
   key: "transfer-history",
   sys: "assets",
@@ -4025,7 +4183,7 @@ window.extractKeywords = function (text) {
   return found.concat(out);
 };
 
-/* ---- block 3 (ต้นฉบับบรรทัด 3111) ---- */
+/* ---- block 3 (ต้นฉบับบรรทัด 3195) ---- */
 const DELREQ_SEEN_KEY = "rms_delreq_seen";
 window.__DELREQ = {
   list: [],
@@ -4180,7 +4338,7 @@ window.__DELREQ = {
   }
 };
 
-/* ---- block 4 (ต้นฉบับบรรทัด 3241) ---- */
+/* ---- block 4 (ต้นฉบับบรรทัด 3325) ---- */
 const JOBALERT_ROLES = ["Admin", "Technician"];
 const JOBALERT_HOURS = [8, 11, 13, 17];
 const JOBALERT_SEEN = "rms_jobalert_seen";
@@ -4362,10 +4520,10 @@ window.__JOBALERT = {
   }
 };
 
-/* ---- block 5 (ต้นฉบับบรรทัด 3386) ---- */
+/* ---- block 5 (ต้นฉบับบรรทัด 3470) ---- */
 
 
-/* ---- block 6 (ต้นฉบับบรรทัด 3389) ---- */
+/* ---- block 6 (ต้นฉบับบรรทัด 3473) ---- */
 const FCM_VAPID_KEY = "";
 const FCM_ON_KEY = "rms_fcm_on";
 window.__FCM = {
@@ -4543,7 +4701,7 @@ window.__FCM = {
   }
 };
 
-/* ---- block 7 (ต้นฉบับบรรทัด 3516) ---- */
+/* ---- block 7 (ต้นฉบับบรรทัด 3600) ---- */
 window.NOTIFY_ROLES = ["Admin", "Technician"];
 window.askNotifyPermission = function (user) {
   try {
@@ -5459,7 +5617,7 @@ window.deleteWithApproval = async function (opts) {
   return false;
 };
 
-/* ---- block 8 (ต้นฉบับบรรทัด 4063) ---- */
+/* ---- block 8 (ต้นฉบับบรรทัด 4147) ---- */
 const DELREQ_STATUS = {
   pending: {
     label: "รออนุมัติ",
@@ -5734,7 +5892,8 @@ function DeleteApprovals({
   }] : [])];
   const VIA = {
     admin: "Admin ลบเอง",
-    approved: "อนุมัติคำขอลบ"
+    approved: "อนุมัติคำขอลบ",
+    convert: "ย้ายไปทะเบียนทรัพย์สิน"
   };
   const bkRows = (backups || []).filter(b => !kw || [b.entityLabel, b.targetName, b.targetKey, b.byName, b.requesterName, b.reason, b.project].some(v => String(v || "").toLowerCase().includes(kw)));
   return React.createElement(React.Fragment, null, React.createElement("div", {
@@ -6273,7 +6432,7 @@ function DeleteApprovals({
 }
 window.DeleteApprovals = DeleteApprovals;
 
-/* ---- block 9 (ต้นฉบับบรรทัด 4413) ---- */
+/* ---- block 9 (ต้นฉบับบรรทัด 4497) ---- */
 const {
   useState,
   useEffect,
@@ -6522,7 +6681,7 @@ Object.assign(window, {
   simulate
 });
 
-/* ---- block 10 (ต้นฉบับบรรทัด 4516) ---- */
+/* ---- block 10 (ต้นฉบับบรรทัด 4600) ---- */
 function InstallAppButton() {
   const [, force] = React.useReducer(x => x + 1, 0);
   const [busy, setBusy] = React.useState(false);
@@ -6750,7 +6909,7 @@ function Login({
 }
 window.Login = Login;
 
-/* ---- block 11 (ต้นฉบับบรรทัด 4699) ---- */
+/* ---- block 11 (ต้นฉบับบรรทัด 4783) ---- */
 function sigCanvasToDataUrl(src, dropWhite) {
   const w = src.width,
     h = src.height;
@@ -7954,7 +8113,7 @@ function Sidebar({
 }
 window.Sidebar = Sidebar;
 
-/* ---- block 12 (ต้นฉบับบรรทัด 5140) ---- */
+/* ---- block 12 (ต้นฉบับบรรทัด 5224) ---- */
 function Projects({
   user
 }) {
@@ -8777,7 +8936,7 @@ function ProjectForm({
 }
 window.Projects = Projects;
 
-/* ---- block 13 (ต้นฉบับบรรทัด 5471) ---- */
+/* ---- block 13 (ต้นฉบับบรรทัด 5555) ---- */
 window.parseLatLng = function (text) {
   const s = String(text || "").trim();
   if (!s) return null;
@@ -9174,7 +9333,7 @@ function JobCard({
 }
 window.JobCard = JobCard;
 
-/* ---- block 14 (ต้นฉบับบรรทัด 5717) ---- */
+/* ---- block 14 (ต้นฉบับบรรทัด 5801) ---- */
 function Dashboard({
   user,
   goTo
@@ -10812,7 +10971,7 @@ function Dashboard({
 }
 window.Dashboard = Dashboard;
 
-/* ---- block 15 (ต้นฉบับบรรทัด 6377) ---- */
+/* ---- block 15 (ต้นฉบับบรรทัด 6461) ---- */
 function Repairs({
   user
 }) {
@@ -14116,7 +14275,7 @@ window.RepairDetail = RepairDetail;
 window.EditRepairModal = EditRepairModal;
 window.AssessModal = AssessModal;
 
-/* ---- block 16 (ต้นฉบับบรรทัด 7599) ---- */
+/* ---- block 16 (ต้นฉบับบรรทัด 7683) ---- */
 function Users({
   user
 }) {
@@ -14690,7 +14849,7 @@ function UserForm({
 }
 window.Users = Users;
 
-/* ---- block 17 (ต้นฉบับบรรทัด 7783) ---- */
+/* ---- block 17 (ต้นฉบับบรรทัด 7867) ---- */
 function Categories({
   user
 }) {
@@ -14955,7 +15114,7 @@ function CatForm({
 }
 window.Categories = Categories;
 
-/* ---- block 18 (ต้นฉบับบรรทัด 7871) ---- */
+/* ---- block 18 (ต้นฉบับบรรทัด 7955) ---- */
 function gdriveThumb(url, sz = 600) {
   if (!url) return null;
   let m = url.match(/\/d\/([a-zA-Z0-9_-]+)/);
@@ -18188,7 +18347,7 @@ function MachineDetail({
 }
 window.Machines = Machines;
 
-/* ---- block 19 (ต้นฉบับบรรทัด 8879) ---- */
+/* ---- block 19 (ต้นฉบับบรรทัด 8963) ---- */
 function WithdrawalLogo() {
   return React.createElement("svg", {
     className: "paper-logo",
@@ -22359,7 +22518,7 @@ function MachineTransferHistory({
   }, "\u0E44\u0E21\u0E48\u0E1E\u0E1A\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22"), React.createElement("div", null, "\u0E22\u0E31\u0E07\u0E44\u0E21\u0E48\u0E21\u0E35\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23\u0E23\u0E30\u0E2B\u0E27\u0E48\u0E32\u0E07\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23"))))))));
 }
 
-/* ---- block 20 (ต้นฉบับบรรทัด 10241) ---- */
+/* ---- block 20 (ต้นฉบับบรรทัด 10325) ---- */
 function ReporterDashboard({
   user,
   goTo
@@ -23701,7 +23860,7 @@ Object.assign(window, {
   MyRepairs
 });
 
-/* ---- block 21 (ต้นฉบับบรรทัด 10632) ---- */
+/* ---- block 21 (ต้นฉบับบรรทัด 10716) ---- */
 const ASSET_NO_NAME = "— ไม่ระบุชื่อ —";
 const fmtQtyUnits = byUnit => Object.entries(byUnit).map(([u, n]) => `${n.toLocaleString("th-TH")}${u ? " " + u : ""}`).join(" + ") || "0";
 function summarizeAssetsByName(list) {
@@ -23831,6 +23990,69 @@ function AssetRegistry({
   user
 }) {
   const canEdit = ["Admin", "Officer", "Engineer"].includes(window.effectiveRole(user));
+  const canConvert = window.canAccessPage(user, "machine-to-asset");
+  const convertMachine = async r => {
+    const id = String(r.key || "").replace(/^MC:/, "");
+    const m = (window.__DATA.machines || []).find(x => String(x.id) === id);
+    if (!m) {
+      Swal.fire({
+        icon: "error",
+        title: "ไม่พบเครื่องจักรนี้"
+      });
+      return;
+    }
+    const esc = v => String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    const nRep = (window.__DATA.repairs || []).filter(x => !x.assetKey && m.code && x.machineCode === m.code).length;
+    const c = await Swal.fire({
+      title: "ย้ายไปทะเบียนทรัพย์สิน?",
+      icon: "question",
+      width: 560,
+      html: `<div style="text-align:left;font-size:14px"><b>${esc(m.code || "")}</b> ${esc(m.name || "")}
+        <div style="color:#64748B;font-size:13px;margin-top:4px">${esc(window.projectShort(m.project || "") || "-")}${m.subSite ? ` · ${esc(m.subSite)}` : ""}</div>
+        <ul style="font-size:13px;margin:10px 0 0 18px;padding:0;line-height:1.7">
+          <li>สร้างรายการใหม่ในทะเบียนทรัพย์สิน (1 เครื่อง) พร้อมประวัติการย้ายเดิม</li>
+          <li>ลบออกจากทะเบียนเครื่องจักร (ข้อมูล PM/ชั่วโมงทำงานจะไม่ใช้ต่อ) · กู้คืนได้ที่ การแจ้งเตือน → กู้คืนข้อมูล</li>
+          ${nRep ? `<li>ใบแจ้งซ่อม ${nRep} ใบที่อ้างเครื่องนี้ จะเปลี่ยนไปอ้างทรัพย์สินแทน</li>` : ""}
+          <li>รายการในใบส่งของที่อ้างเครื่องนี้ จะเปลี่ยนเป็นรายการทรัพย์สิน</li>
+        </ul></div>`,
+      showCancelButton: true,
+      confirmButtonText: "ย้ายไปทะเบียนทรัพย์สิน",
+      cancelButtonText: "ยกเลิก",
+      confirmButtonColor: "#1E40AF"
+    });
+    if (!c.isConfirmed) return;
+    Swal.fire({
+      title: "กำลังย้าย...",
+      allowOutsideClick: false,
+      didOpen: () => Swal.showLoading()
+    });
+    try {
+      const res = await window.api("convertMachineToAsset", {
+        id,
+        by: {
+          id: user.id,
+          name: user.name,
+          role: user.role
+        }
+      });
+      if (!(window.__ASSETSYNC && window.__ASSETSYNC.live)) {
+        window.__DATA.assetRegistry = null;
+        setRows(null);
+      } else setRows(r => r ? [...r] : r);
+      const sum = window.cascadeSummary(res);
+      Swal.fire({
+        icon: "success",
+        title: "ย้ายไปทะเบียนทรัพย์สินแล้ว",
+        html: `${esc(m.code || "")} ${esc(m.name || "")}${sum ? `<br/><span style="font-size:13px;color:#64748B">อัปเดตข้อมูลที่ลิงก์อยู่: ${esc(sum)}</span>` : ""}`
+      });
+    } catch (err) {
+      Swal.fire({
+        icon: "error",
+        title: "ย้ายไม่สำเร็จ",
+        text: err.message
+      });
+    }
+  };
   const [rows, setRows] = React.useState(() => window.__DATA.assetRegistry || null);
   const [err, setErr] = React.useState("");
   const [q, setQ] = React.useState("");
@@ -24045,7 +24267,7 @@ function AssetRegistry({
     ...prev,
     [k]: !prev[k]
   }));
-  const colCount = canEdit ? 10 : 9;
+  const colCount = canEdit || canConvert ? 10 : 9;
   const renderRow = r => React.createElement("tr", {
     key: r.key
   }, React.createElement("td", null, React.createElement("span", {
@@ -24213,9 +24435,9 @@ function AssetRegistry({
     }
   }, React.createElement("i", {
     className: "fa-solid fa-clock-rotate-left"
-  }))), canEdit && React.createElement("td", null, React.createElement("div", {
+  }))), (canEdit || canConvert) && React.createElement("td", null, React.createElement("div", {
     className: "row-actions"
-  }, r.__src === "machine" ? React.createElement(React.Fragment, null, React.createElement("button", {
+  }, r.__src === "machine" ? React.createElement(React.Fragment, null, canEdit && React.createElement("button", {
     className: "ia",
     title: "\u0E22\u0E49\u0E32\u0E22\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23 (\u0E2D\u0E2D\u0E01\u0E43\u0E1A\u0E2A\u0E48\u0E07\u0E02\u0E2D\u0E07)",
     style: {
@@ -24241,7 +24463,16 @@ function AssetRegistry({
     }
   }, React.createElement("i", {
     className: "fa-solid fa-eye"
-  }))) : React.createElement(React.Fragment, null, React.createElement("button", {
+  })), canConvert && React.createElement("button", {
+    className: "ia",
+    title: "\u0E22\u0E49\u0E32\u0E22\u0E44\u0E1B\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E17\u0E23\u0E31\u0E1E\u0E22\u0E4C\u0E2A\u0E34\u0E19 (\u0E25\u0E1A\u0E2D\u0E2D\u0E01\u0E08\u0E32\u0E01\u0E17\u0E30\u0E40\u0E1A\u0E35\u0E22\u0E19\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23)",
+    onClick: () => convertMachine(r),
+    style: {
+      color: "#047857"
+    }
+  }, React.createElement("i", {
+    className: "fa-solid fa-boxes-packing"
+  }))) : canEdit && React.createElement(React.Fragment, null, React.createElement("button", {
     className: "ia",
     title: "\u0E22\u0E49\u0E32\u0E22\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23 (\u0E2D\u0E2D\u0E01\u0E43\u0E1A\u0E2A\u0E48\u0E07\u0E02\u0E2D\u0E07)",
     style: {
@@ -24730,7 +24961,7 @@ function AssetRegistry({
     className: "hide-on-mobile"
   }, "\u0E01\u0E23\u0E23\u0E21\u0E2A\u0E34\u0E17\u0E18\u0E34\u0E4C"), React.createElement("th", {
     className: "hide-on-mobile"
-  }, "\u0E1C\u0E39\u0E49\u0E16\u0E37\u0E2D\u0E04\u0E23\u0E2D\u0E07"), React.createElement("th", null, "\u0E2A\u0E16\u0E32\u0E19\u0E17\u0E35\u0E48 (\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23)"), canEdit && React.createElement("th", null, "\u0E08\u0E31\u0E14\u0E01\u0E32\u0E23"))), React.createElement("tbody", null, !groups && filtered.map(r => renderRow(r)), groups && groups.map(g => {
+  }, "\u0E1C\u0E39\u0E49\u0E16\u0E37\u0E2D\u0E04\u0E23\u0E2D\u0E07"), React.createElement("th", null, "\u0E2A\u0E16\u0E32\u0E19\u0E17\u0E35\u0E48 (\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23)"), (canEdit || canConvert) && React.createElement("th", null, "\u0E08\u0E31\u0E14\u0E01\u0E32\u0E23"))), React.createElement("tbody", null, !groups && filtered.map(r => renderRow(r)), groups && groups.map(g => {
     const isCollapsed = !!collapsed[g.key];
     return React.createElement(React.Fragment, {
       key: g.key
@@ -27369,7 +27600,7 @@ function DeliveryOrderEdit({
 window.AssetRegistry = AssetRegistry;
 window.DeliveryOrders = DeliveryOrders;
 
-/* ---- block 22 (ต้นฉบับบรรทัด 12275) ---- */
+/* ---- block 22 (ต้นฉบับบรรทัด 12390) ---- */
 const PIN_LEN = 6;
 const PIN_MAX_FAIL = 5;
 const PIN_GRACE_MS = 60 * 1000;
@@ -27843,7 +28074,7 @@ function PinSetupModal({
 window.PinLockScreen = PinLockScreen;
 window.PinSetupModal = PinSetupModal;
 
-/* ---- block 23 (ต้นฉบับบรรทัด 12611) ---- */
+/* ---- block 23 (ต้นฉบับบรรทัด 12726) ---- */
 function Permissions({
   user
 }) {
@@ -28463,7 +28694,7 @@ function Permissions({
 }
 window.Permissions = Permissions;
 
-/* ---- block 24 (ต้นฉบับบรรทัด 12964) ---- */
+/* ---- block 24 (ต้นฉบับบรรทัด 13079) ---- */
 function WorkspacePicker({
   user,
   onContinue,
@@ -28767,12 +28998,14 @@ function SpareParts({
         count: 0,
         qty: 0,
         total: 0,
-        parts: {}
+        parts: {},
+        lines: []
       };
       const g = map[k];
       g.count += 1;
       g.qty += r.qty;
       g.total += r.total;
+      g.lines.push(r);
       if (r.project) g.projects.add(r.project);
       g.repairs.add(r.running);
       const pk = r.name.toLowerCase();
@@ -28795,6 +29028,8 @@ function SpareParts({
       ...g,
       projects: [...g.projects],
       repairs: [...g.repairs],
+      lines: g.lines.slice().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)),
+      machine: (window.__DATA.machines || []).find(x => g.code && x.code === g.code) || null,
       parts: Object.values(g.parts).map(x => ({
         ...x,
         suppliers: [...x.suppliers],
@@ -29355,197 +29590,302 @@ function SpareParts({
       },
       onClick: () => setDetail(pp.last.repair)
     }, pp.last.running)))))))));
-  })) : view === "machine" ? React.createElement("table", {
-    className: "data"
-  }, React.createElement("thead", null, React.createElement("tr", null, React.createElement("th", {
-    style: {
-      width: 28
-    }
-  }), React.createElement("th", null, "\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23"), React.createElement("th", {
-    className: "hide-on-mobile"
-  }, "\u0E42\u0E04\u0E23\u0E07\u0E01\u0E32\u0E23"), React.createElement("th", null, "\u0E43\u0E1A\u0E41\u0E08\u0E49\u0E07\u0E0B\u0E48\u0E2D\u0E21"), React.createElement("th", {
-    className: "hide-on-mobile"
-  }, "\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23\u0E2D\u0E30\u0E44\u0E2B\u0E25\u0E48"), React.createElement("th", null, "\u0E08\u0E33\u0E19\u0E27\u0E19\u0E0A\u0E34\u0E49\u0E19"), React.createElement("th", {
-    style: {
-      textAlign: "right"
-    }
-  }, "\u0E21\u0E39\u0E25\u0E04\u0E48\u0E32\u0E2D\u0E30\u0E44\u0E2B\u0E25\u0E48\u0E23\u0E27\u0E21"))), React.createElement("tbody", null, byMachine.map(g => {
-    const open = !!openMc[g.key];
-    const share = totalCost > 0 ? g.total / totalCost * 100 : 0;
-    return React.createElement(React.Fragment, {
-      key: g.key
-    }, React.createElement("tr", {
-      style: {
-        cursor: "pointer"
-      },
-      onClick: () => setOpenMc(p => ({
-        ...p,
-        [g.key]: !p[g.key]
-      }))
-    }, React.createElement("td", {
-      style: {
-        color: "var(--muted)"
-      }
-    }, React.createElement("i", {
-      className: `fa-solid fa-chevron-${open ? "down" : "right"}`
-    })), React.createElement("td", null, g.code ? React.createElement(React.Fragment, null, React.createElement("span", {
-      className: "ticket-id"
-    }, g.code), g.name ? React.createElement("div", {
-      style: {
-        fontSize: 12,
-        color: "var(--muted)",
-        marginTop: 2
-      }
-    }, g.name) : null) : React.createElement("span", {
-      style: {
-        color: "var(--muted)"
-      }
-    }, "\u2014 \u0E44\u0E21\u0E48\u0E23\u0E30\u0E1A\u0E38\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23 \u2014")), React.createElement("td", {
-      className: "hide-on-mobile",
-      style: {
-        fontSize: 13
-      }
-    }, g.projects.length ? g.projects.map(x => window.projectShort ? window.projectShort(x) : x).join(", ") : "—"), React.createElement("td", null, g.repairs.length.toLocaleString("th-TH"), " \u0E43\u0E1A"), React.createElement("td", {
-      className: "hide-on-mobile"
-    }, g.parts.length.toLocaleString("th-TH"), " \u0E0A\u0E19\u0E34\u0E14 \xB7 ", g.count.toLocaleString("th-TH"), " \u0E23\u0E32\u0E22\u0E01\u0E32\u0E23"), React.createElement("td", {
-      style: {
-        whiteSpace: "nowrap"
-      }
-    }, g.qty.toLocaleString("th-TH")), React.createElement("td", {
-      style: {
-        whiteSpace: "nowrap",
-        textAlign: "right"
-      }
-    }, React.createElement("div", {
-      style: {
-        fontWeight: 600,
-        color: "var(--primary)"
-      }
-    }, "\u0E3F", fmt(g.total)), React.createElement("div", {
-      style: {
-        fontSize: 11,
-        color: "var(--muted)"
-      }
-    }, share.toFixed(1), "% \u0E02\u0E2D\u0E07\u0E17\u0E31\u0E49\u0E07\u0E2B\u0E21\u0E14"))), open && React.createElement("tr", null, React.createElement("td", null), React.createElement("td", {
-      colSpan: "6",
-      style: {
-        background: "#FAFBFC",
-        padding: "8px 12px 12px"
-      }
-    }, React.createElement("table", {
-      style: {
-        width: "100%",
-        borderCollapse: "collapse",
-        fontSize: 12.5
-      }
-    }, React.createElement("thead", null, React.createElement("tr", {
-      style: {
-        color: "var(--muted)"
-      }
-    }, React.createElement("th", {
-      style: {
-        textAlign: "left",
-        padding: "6px 8px",
-        fontWeight: 500
-      }
-    }, "\u0E2D\u0E30\u0E44\u0E2B\u0E25\u0E48 / \u0E23\u0E32\u0E22\u0E01\u0E32\u0E23"), React.createElement("th", {
-      style: {
-        textAlign: "center",
-        padding: "6px 8px",
-        fontWeight: 500
-      }
-    }, "\u0E43\u0E0A\u0E49 (\u0E04\u0E23\u0E31\u0E49\u0E07)"), React.createElement("th", {
-      style: {
-        textAlign: "center",
-        padding: "6px 8px",
-        fontWeight: 500
-      }
-    }, "\u0E08\u0E33\u0E19\u0E27\u0E19\u0E23\u0E27\u0E21"), React.createElement("th", {
-      style: {
-        textAlign: "right",
-        padding: "6px 8px",
-        fontWeight: 500
-      }
-    }, "\u0E21\u0E39\u0E25\u0E04\u0E48\u0E32\u0E23\u0E27\u0E21"), React.createElement("th", {
-      className: "hide-on-mobile",
-      style: {
-        textAlign: "left",
-        padding: "6px 8px",
-        fontWeight: 500
-      }
-    }, "\u0E41\u0E2B\u0E25\u0E48\u0E07\u0E0B\u0E37\u0E49\u0E2D"), React.createElement("th", {
-      className: "hide-on-mobile",
-      style: {
-        textAlign: "left",
-        padding: "6px 8px",
-        fontWeight: 500
-      }
-    }, "\u0E43\u0E1A\u0E41\u0E08\u0E49\u0E07\u0E0B\u0E48\u0E2D\u0E21"))), React.createElement("tbody", null, g.parts.map((pp, k) => React.createElement("tr", {
-      key: k,
-      style: {
-        borderTop: "1px solid var(--line-soft)"
-      }
-    }, React.createElement("td", {
-      style: {
-        padding: "6px 8px",
-        fontWeight: 500
-      }
-    }, pp.name), React.createElement("td", {
-      style: {
-        padding: "6px 8px",
-        textAlign: "center"
-      }
-    }, pp.count), React.createElement("td", {
-      style: {
-        padding: "6px 8px",
-        textAlign: "center"
-      }
-    }, pp.qty.toLocaleString("th-TH")), React.createElement("td", {
-      style: {
-        padding: "6px 8px",
-        textAlign: "right",
-        whiteSpace: "nowrap",
-        fontFamily: "JetBrains Mono,monospace",
-        color: "var(--primary)"
-      }
-    }, "\u0E3F", fmt(pp.total)), React.createElement("td", {
-      className: "hide-on-mobile",
-      style: {
-        padding: "6px 8px",
-        color: "var(--muted)"
-      }
-    }, pp.suppliers.join(", ") || "—"), React.createElement("td", {
-      className: "hide-on-mobile",
-      style: {
-        padding: "6px 8px"
-      }
-    }, pp.runnings.map(rn => {
-      const rep = filtered.find(x => x.running === rn);
-      return React.createElement("span", {
-        key: rn,
-        className: "ticket-id",
-        style: {
-          cursor: "pointer",
-          textDecoration: "underline",
-          marginRight: 4,
-          display: "inline-block",
-          marginBottom: 2
-        },
-        onClick: e => {
-          e.stopPropagation();
-          rep && setDetail(rep.repair);
-        }
-      }, rn);
-    })))))))));
-  }), byMachine.length === 0 && React.createElement("tr", null, React.createElement("td", {
-    colSpan: "7"
-  }, React.createElement("div", {
+  })) : view === "machine" ? byMachine.length === 0 ? React.createElement("div", {
     className: "empty"
   }, React.createElement("i", {
     className: "fa-solid fa-industry"
   }), React.createElement("div", {
     className: "t"
-  }, "\u0E22\u0E31\u0E07\u0E44\u0E21\u0E48\u0E21\u0E35\u0E2D\u0E30\u0E44\u0E2B\u0E25\u0E48\u0E17\u0E35\u0E48\u0E1A\u0E31\u0E19\u0E17\u0E36\u0E01\u0E44\u0E27\u0E49")))))) : React.createElement("table", {
+  }, "\u0E22\u0E31\u0E07\u0E44\u0E21\u0E48\u0E21\u0E35\u0E2D\u0E30\u0E44\u0E2B\u0E25\u0E48\u0E17\u0E35\u0E48\u0E1A\u0E31\u0E19\u0E17\u0E36\u0E01\u0E44\u0E27\u0E49")) : React.createElement("div", {
+    style: {
+      display: "grid",
+      gridTemplateColumns: "repeat(auto-fit,minmax(min(100%,560px),1fr))",
+      gap: 12,
+      padding: 16,
+      alignItems: "start"
+    }
+  }, byMachine.map(g => {
+    const closed = !!openMc[g.key];
+    const share = totalCost > 0 ? g.total / totalCost * 100 : 0;
+    const m = g.machine;
+    const sub = m ? [[m.brand, m.model].filter(Boolean).join(" "), m.serial ? `S/N ${m.serial}` : ""].filter(Boolean).join(" · ") : "";
+    const th = {
+      padding: "7px 10px",
+      textAlign: "left",
+      color: "var(--muted)",
+      fontWeight: 500,
+      fontSize: 12,
+      borderBottom: "1px solid var(--line-soft)",
+      whiteSpace: "nowrap"
+    };
+    const td = {
+      padding: "8px 10px",
+      verticalAlign: "top",
+      fontSize: 13
+    };
+    return React.createElement("div", {
+      key: g.key,
+      style: {
+        border: "1px solid var(--line)",
+        borderRadius: 12,
+        overflow: "hidden",
+        background: "#fff"
+      }
+    }, React.createElement("div", {
+      onClick: () => setOpenMc(p => ({
+        ...p,
+        [g.key]: !p[g.key]
+      })),
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 12,
+        flexWrap: "wrap",
+        padding: "12px 14px",
+        cursor: "pointer",
+        background: closed ? "#fff" : "#FAFBFC",
+        borderBottom: closed ? "none" : "1px solid var(--line)"
+      }
+    }, React.createElement("i", {
+      className: `fa-solid fa-chevron-${closed ? "right" : "down"}`,
+      style: {
+        color: "var(--muted)",
+        fontSize: 12,
+        width: 12
+      }
+    }), React.createElement("span", {
+      style: {
+        width: 36,
+        height: 36,
+        borderRadius: 9,
+        display: "grid",
+        placeItems: "center",
+        flexShrink: 0,
+        background: g.code ? "var(--accent-soft)" : "#F1F5F9",
+        color: g.code ? "var(--primary)" : "#64748B"
+      }
+    }, React.createElement("i", {
+      className: `fa-solid ${g.code ? "fa-truck-front" : "fa-circle-question"}`
+    })), React.createElement("div", {
+      style: {
+        flex: "1 1 200px",
+        minWidth: 0
+      }
+    }, React.createElement("div", {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 8,
+        flexWrap: "wrap"
+      }
+    }, g.code ? React.createElement("span", {
+      className: "mono",
+      style: {
+        fontWeight: 600,
+        color: "var(--primary)"
+      }
+    }, g.code) : React.createElement("span", {
+      style: {
+        fontWeight: 600
+      }
+    }, "\u0E44\u0E21\u0E48\u0E23\u0E30\u0E1A\u0E38\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E08\u0E31\u0E01\u0E23"), g.name && React.createElement("span", {
+      style: {
+        fontWeight: 600
+      }
+    }, g.name)), React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: "var(--muted)",
+        marginTop: 2,
+        display: "flex",
+        gap: 10,
+        flexWrap: "wrap"
+      }
+    }, sub && React.createElement("span", null, sub), (m ? m.project : g.projects[0]) && React.createElement("span", null, React.createElement("i", {
+      className: "fa-solid fa-diagram-project",
+      style: {
+        marginRight: 4
+      }
+    }), window.projectShort(m && m.project || g.projects[0]), m && m.subSite ? ` · ${m.subSite}` : ""))), React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 6,
+        flexWrap: "wrap",
+        alignItems: "center"
+      }
+    }, React.createElement("span", {
+      style: {
+        fontSize: 12,
+        padding: "3px 10px",
+        borderRadius: 999,
+        background: "#F1F5F9",
+        color: "#334155"
+      }
+    }, g.repairs.length.toLocaleString("th-TH"), " \u0E43\u0E1A\u0E41\u0E08\u0E49\u0E07\u0E0B\u0E48\u0E2D\u0E21"), React.createElement("span", {
+      style: {
+        fontSize: 12,
+        padding: "3px 10px",
+        borderRadius: 999,
+        background: "#F1F5F9",
+        color: "#334155"
+      }
+    }, g.count.toLocaleString("th-TH"), " \u0E23\u0E32\u0E22\u0E01\u0E32\u0E23 \xB7 ", g.qty.toLocaleString("th-TH"), " \u0E0A\u0E34\u0E49\u0E19"), React.createElement("span", {
+      style: {
+        fontSize: 12.5,
+        fontWeight: 700,
+        padding: "3px 11px",
+        borderRadius: 999,
+        background: "var(--accent-soft)",
+        color: "var(--primary)"
+      },
+      title: `${share.toFixed(1)}% ของมูลค่าอะไหล่ทั้งหมด`
+    }, "\u0E3F", fmt(g.total)))), !closed && React.createElement("div", {
+      className: "table-scroll",
+      style: {
+        overflowX: "auto",
+        WebkitOverflowScrolling: "touch"
+      }
+    }, React.createElement("table", {
+      style: {
+        width: "100%",
+        minWidth: 520,
+        borderCollapse: "collapse",
+        tableLayout: "fixed"
+      }
+    }, React.createElement("colgroup", null, React.createElement("col", null), React.createElement("col", {
+      style: {
+        width: 52
+      }
+    }), React.createElement("col", {
+      style: {
+        width: 92
+      }
+    }), React.createElement("col", {
+      style: {
+        width: 96
+      }
+    }), React.createElement("col", {
+      style: {
+        width: "22%"
+      }
+    }), React.createElement("col", {
+      style: {
+        width: 132
+      }
+    })), React.createElement("thead", null, React.createElement("tr", null, React.createElement("th", {
+      style: th
+    }, "\u0E2D\u0E30\u0E44\u0E2B\u0E25\u0E48 / \u0E23\u0E32\u0E22\u0E01\u0E32\u0E23"), React.createElement("th", {
+      style: {
+        ...th,
+        textAlign: "center"
+      }
+    }, "\u0E08\u0E33\u0E19\u0E27\u0E19"), React.createElement("th", {
+      style: {
+        ...th,
+        textAlign: "right"
+      }
+    }, "\u0E23\u0E32\u0E04\u0E32/\u0E2B\u0E19\u0E48\u0E27\u0E22"), React.createElement("th", {
+      style: {
+        ...th,
+        textAlign: "right"
+      }
+    }, "\u0E23\u0E27\u0E21"), React.createElement("th", {
+      style: th
+    }, "\u0E41\u0E2B\u0E25\u0E48\u0E07\u0E0B\u0E37\u0E49\u0E2D"), React.createElement("th", {
+      style: th
+    }, "\u0E43\u0E1A\u0E41\u0E08\u0E49\u0E07\u0E0B\u0E48\u0E2D\u0E21 / \u0E27\u0E31\u0E19\u0E17\u0E35\u0E48"))), React.createElement("tbody", null, g.lines.map(r => React.createElement("tr", {
+      key: r.key,
+      style: {
+        borderTop: "1px solid var(--line-soft)"
+      }
+    }, React.createElement("td", {
+      style: {
+        ...td,
+        fontWeight: 500,
+        overflowWrap: "anywhere"
+      }
+    }, r.name, r.photos && r.photos.length > 0 && React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 4,
+        marginTop: 4
+      }
+    }, r.photos.slice(0, 2).map((u, i) => React.createElement(PhotoThumb, {
+      key: i,
+      url: u,
+      size: 32
+    })))), React.createElement("td", {
+      style: {
+        ...td,
+        textAlign: "center"
+      }
+    }, r.qty.toLocaleString("th-TH")), React.createElement("td", {
+      style: {
+        ...td,
+        textAlign: "right",
+        whiteSpace: "nowrap",
+        color: "var(--muted)"
+      }
+    }, "\u0E3F", fmt(r.unitPrice)), React.createElement("td", {
+      style: {
+        ...td,
+        textAlign: "right",
+        whiteSpace: "nowrap",
+        fontWeight: 600,
+        color: "var(--primary)"
+      }
+    }, "\u0E3F", fmt(r.total)), React.createElement("td", {
+      style: {
+        ...td,
+        fontSize: 12.5,
+        color: r.supplier ? "var(--text)" : "var(--muted)",
+        overflowWrap: "anywhere"
+      }
+    }, r.supplier || "—"), React.createElement("td", {
+      style: td
+    }, React.createElement("span", {
+      className: "ticket-id",
+      style: {
+        cursor: "pointer",
+        textDecoration: "underline",
+        fontSize: 11.5,
+        whiteSpace: "nowrap"
+      },
+      onClick: () => setDetail(r.repair)
+    }, r.running), React.createElement("div", {
+      style: {
+        fontSize: 11.5,
+        color: "var(--muted)",
+        marginTop: 3
+      }
+    }, window.fmtDateTH ? window.fmtDateTH(r.createdAt) : window.__DATA.fmtDate(r.createdAt)))))), React.createElement("tfoot", null, React.createElement("tr", {
+      style: {
+        borderTop: "2px solid var(--line)",
+        background: "#FAFBFC"
+      }
+    }, React.createElement("td", {
+      style: {
+        ...td,
+        fontWeight: 600
+      },
+      colSpan: 3
+    }, "\u0E23\u0E27\u0E21\u0E04\u0E31\u0E19\u0E19\u0E35\u0E49 \xB7 ", g.parts.length.toLocaleString("th-TH"), " \u0E0A\u0E19\u0E34\u0E14\u0E2D\u0E30\u0E44\u0E2B\u0E25\u0E48"), React.createElement("td", {
+      style: {
+        ...td,
+        textAlign: "right",
+        fontWeight: 700,
+        color: "var(--primary)",
+        whiteSpace: "nowrap"
+      }
+    }, "\u0E3F", fmt(g.total)), React.createElement("td", {
+      style: {
+        ...td,
+        color: "var(--muted)",
+        fontSize: 12
+      },
+      colSpan: 2
+    }, share.toFixed(1), "% \u0E02\u0E2D\u0E07\u0E21\u0E39\u0E25\u0E04\u0E48\u0E32\u0E2D\u0E30\u0E44\u0E2B\u0E25\u0E48\u0E17\u0E31\u0E49\u0E07\u0E2B\u0E21\u0E14"))))));
+  })) : React.createElement("table", {
     className: "data"
   }, React.createElement("thead", null, React.createElement("tr", null, React.createElement("th", null, "\u0E2D\u0E30\u0E44\u0E2B\u0E25\u0E48 / \u0E23\u0E32\u0E22\u0E01\u0E32\u0E23"), React.createElement("th", {
     className: "hide-on-mobile"
@@ -29784,7 +30124,10 @@ function RepairBacklog({
 @page{size:A4 landscape;margin:8mm}
 *{box-sizing:border-box}
 body{font-family:'Sarabun','Kanit',sans-serif;font-size:11.5px;color:#000;margin:0}
-.top{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:1.5px solid #000;padding-bottom:4px;margin-bottom:6px}
+/* หัวกระดาษอยู่ใน <thead> ของตารางครอบ → เบราว์เซอร์พิมพ์ซ้ำทุกหน้า */
+table.page{width:100%;border-collapse:collapse;table-layout:auto}
+table.page>thead>tr>td,table.page>tbody>tr>td{border:none;padding:0}
+.top{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:1.5px solid #000;padding-bottom:3px;margin-bottom:6px}
 .top h1{font-size:17px;margin:0}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:5mm 6mm;align-items:start}
 .card{break-inside:avoid;page-break-inside:avoid;border:1px solid #000}
@@ -29798,8 +30141,7 @@ td.c,th.c{text-align:center}td.r,th.r{text-align:right;white-space:nowrap}
 tr.blank td{height:7.5mm}
 .fin{text-decoration:line-through;color:#777}
 </style></head><body>
-<div class="top"><h1>สรุปรายการซ่อมค้างแต่ละคัน</h1><div class="sm">${esc(filt)} · ${shown.filter(g => !g.none).length} คัน · ${totalTickets} ใบ · พิมพ์ ${esc(window.__DATA.fmtDateTime(new Date()))}</div></div>
-<div class="grid">${cards}</div></body></html>`;
+<table class="page"><thead><tr><td><div class="top"><h1>สรุปรายการซ่อมค้างแต่ละคัน</h1><div class="sm">${esc(filt)} · ${shown.filter(g => !g.none).length} คัน · ${totalTickets} ใบ · พิมพ์ ${esc(window.fmtStamp ? window.fmtStamp(new Date()) : window.__DATA.fmtDateTime(new Date()))}</div></div></td></tr></thead><tbody><tr><td><div class="grid">${cards}</div></td></tr></tbody></table></body></html>`;
     w.document.open();
     w.document.write(html);
     w.document.close();
